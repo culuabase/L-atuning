@@ -600,7 +600,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             artifact_name: LuaTuning-VST3-ARA2-${displayTag}-Windows
             cmake_args: '-G "Visual Studio 17 2022" -A x64'
     steps:
@@ -610,7 +610,7 @@ jobs:
       - name: Clone Celemony ARA 2 SDK (2.2.0 for JUCE 8.0.4)
         run: git clone --recursive --depth 1 --branch releases/2.2.0 https://github.com/Celemony/ARA_SDK.git ARA_SDK
       - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release \${{ matrix.cmake_args }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \${{ matrix.cmake_args }}
       - name: Build VST3 Release
         run: cmake --build build --config Release --target LuaTuning_VST3 -j 4
       - name: List built artifacts
