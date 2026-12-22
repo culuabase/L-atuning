@@ -375,3 +375,58 @@ export function splitVocalNote(note: VocalNote, splitTime: number): [VocalNote, 
 
   return [leftNote, rightNote];
 }
+
+export function mergeVocalNotes(notesToMerge: VocalNote[]): VocalNote | null {
+  const voiced = notesToMerge.filter((n) => !n.isUnvoiced).sort((a, b) => a.startTime - b.startTime);
+  if (voiced.length < 2) return null;
+
+  const first = voiced[0];
+  const last = voiced[voiced.length - 1];
+  const mergedCurve: PitchPoint[] = voiced
+    .flatMap((n) => n.pitchCurve)
+    .sort((a, b) => a.time - b.time);
+
+  const voicedPitches = mergedCurve.filter((p) => p.voiced).map((p) => p.midi);
+  const origMidi = voicedPitches.length > 0 ? median(voicedPitches) : first.originalMidi;
+
+  let sqSum = 0;
+  for (const m of voicedPitches) {
+    const c = (m - origMidi) * 100;
+    sqSum += c * c;
+  }
+  const vibratoDepthCents =
+    voicedPitches.length > 0 ? Math.round(Math.min(95, Math.sqrt(sqSum / voicedPitches.length) * 1.414)) : 0;
+
+  const totalDur = Math.max(0.01, last.endTime - first.startTime);
+  const avgShift =
+    voiced.reduce((acc, n) => acc + (n.targetMidi - n.originalMidi) * (n.endTime - n.startTime), 0) / totalDur;
+  const avgFormant =
+    voiced.reduce((acc, n) => acc + n.formantShift * (n.endTime - n.startTime), 0) / totalDur;
+  const avgGain = voiced.reduce((acc, n) => acc + n.gainDb * (n.endTime - n.startTime), 0) / totalDur;
+
+  const envPoints = Math.min(48, Math.max(16, mergedCurve.length));
+  const rmsEnvelope: number[] = [];
+  if (mergedCurve.length > 0) {
+    for (let e = 0; e < envPoints; e++) {
+      const idx = Math.min(mergedCurve.length - 1, Math.floor((e / (envPoints - 1)) * (mergedCurve.length - 1)));
+      rmsEnvelope.push(mergedCurve[idx].amplitude);
+    }
+  } else {
+    rmsEnvelope.push(...voiced.flatMap((n) => n.rmsEnvelope));
+  }
+
+  return {
+    ...first,
+    id: `merged-${Date.now().toString(36)}`,
+    startTime: first.startTime,
+    endTime: last.endTime,
+    originalMidi: origMidi,
+    targetMidi: origMidi + avgShift,
+    vibratoDepthCents,
+    formantShift: Number(avgFormant.toFixed(1)),
+    gainDb: Number(avgGain.toFixed(1)),
+    pitchCurve: mergedCurve,
+    rmsEnvelope,
+  };
+}
+

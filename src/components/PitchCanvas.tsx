@@ -55,6 +55,9 @@ interface PitchCanvasProps {
   onQuickFlattenSelected: () => void;
   onQuickResetSelected: () => void;
   onQuickFormantStep: (delta: number) => void;
+  onQuickMergeSelected: () => void;
+  isPlaying: boolean;
+  onDoubleClickPlayToggle: (timeSec: number) => void;
 }
 
 const KEY_RAIL_W = 52;
@@ -93,6 +96,7 @@ type DragState =
     }
   | {
       kind: 'note-resize';
+      side: 'left' | 'right';
       noteId: string;
       startClientX: number;
       initialNote: VocalNote;
@@ -147,6 +151,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   onQuickFlattenSelected,
   onQuickResetSelected,
   onQuickFormantStep,
+  onQuickMergeSelected,
+  onDoubleClickPlayToggle,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -158,6 +164,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [scrollX, setScrollX] = useState(0);
   const [scrollY, setScrollY] = useState(300);
   const [hoverInfo, setHoverInfo] = useState<{ note: VocalNote; x: number; y: number } | null>(null);
+  const [hoverCursor, setHoverCursor] = useState<string>('default');
   const [splitCursorX, setSplitCursorX] = useState<number | null>(null);
 
   const dragRef = useRef<DragState | null>(null);
@@ -390,25 +397,48 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // 6. Vovious Vibrant Pitch-Mapped Note Blobs
+    // 6. Vovious Vibrant Pitch-Warped Organic Note Blobs + subtle Sibilance ribbons
     if (showBlobs) {
+      // Subtle translucent sibilance/breath ribbons along top edge
+      for (const note of sorted) {
+        if (!note.isUnvoiced) continue;
+        const x1 = timeToX(note.startTime);
+        const x2 = timeToX(note.endTime);
+        if (x2 < KEY_RAIL_W || x1 > width) continue;
+        ctx.save();
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.fillRect(x1, gridTop + 2, Math.max(4, x2 - x1), 11);
+        ctx.strokeStyle = 'rgba(203, 213, 225, 0.28)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        for (let hx = x1; hx < x2; hx += 6) {
+          ctx.moveTo(hx, gridTop + 13);
+          ctx.lineTo(Math.min(x2, hx + 5), gridTop + 2);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
       for (const note of sorted) {
         if (note.isUnvoiced) continue;
         const x1 = timeToX(note.startTime);
         const x2 = timeToX(note.endTime);
-        const w = Math.max(9, x2 - x1);
+        const w = Math.max(10, x2 - x1);
         if (x2 < KEY_RAIL_W - 24 || x1 > width + 24) continue;
 
         const displayMidi = bypass ? note.originalMidi : note.targetMidi;
         const yc = midiToY(displayMidi);
         const isSelected = selectedIds.has(note.id);
-        const maxHalfH = Math.max(10, rowHeight * 0.74);
+        const outOfScale =
+          showScaleColors && pitchMode === 'scale' && !isPitchClassInScale(Math.round(displayMidi), scale);
+        const maxHalfH = Math.max(10, rowHeight * 0.72);
         const color = midiToVoviousColor(displayMidi);
+        const keepFactor = bypass ? 1 : note.vibratoScale * (1 - note.driftFlatten * 0.72);
 
         // Soft original pitch ghost line if modified
         if (!bypass && Math.abs(note.targetMidi - note.originalMidi) > 0.08) {
           ctx.save();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
           ctx.setLineDash([3, 3]);
           ctx.lineWidth = 1.1;
           ctx.beginPath();
@@ -418,31 +448,98 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           ctx.restore();
         }
 
-        // Organic smooth waveform envelope blob
-        const env = note.rmsEnvelope.length > 2 ? note.rmsEnvelope : [0.4, 0.85, 0.9, 0.75, 0.35];
+        // Build smooth pitch-warped Vovious organic silhouette hugging the pitch curve + RMS envelope
+        const env = note.rmsEnvelope.length > 2 ? note.rmsEnvelope : [0.35, 0.85, 0.92, 0.78, 0.35];
+        const voicedPts = note.pitchCurve.filter((p) => p.voiced);
         const gainScale = clamp(1 + note.gainDb * 0.032, 0.62, 1.25);
+        const samples = clamp(Math.round(w / 9), 12, 34);
 
+        const topPts: { x: number; y: number }[] = [];
+        const botPts: { x: number; y: number }[] = [];
+
+        let minY = Infinity;
+        let maxY = -Infinity;
+
+        for (let s = 0; s <= samples; s++) {
+          const u = s / samples;
+          const px = x1 + u * w;
+          const t = note.startTime + u * (note.endTime - note.startTime);
+
+          // Sample interpolated RMS amplitude
+          const ePos = u * (env.length - 1);
+          const ei = Math.floor(ePos);
+          const ef = ePos - ei;
+          const a0 = env[ei];
+          const a1 = env[Math.min(env.length - 1, ei + 1)];
+          const amp = a0 + (a1 - a0) * ef;
+
+          // Sample local pitch contour so the blob physically ripples with vibrato & scoops (signature Vovious!)
+          let localMidi = displayMidi;
+          if (voicedPts.length >= 2) {
+            let found = voicedPts[voicedPts.length - 1].midi;
+            if (t <= voicedPts[0].time) found = voicedPts[0].midi;
+            else {
+              for (let k = 0; k < voicedPts.length - 1; k++) {
+                const pA = voicedPts[k];
+                const pB = voicedPts[k + 1];
+                if (t >= pA.time && t <= pB.time) {
+                  const frac = (t - pA.time) / Math.max(1e-5, pB.time - pA.time);
+                  found = pA.midi + (pB.midi - pA.midi) * frac;
+                  break;
+                }
+              }
+            }
+            const dev = clamp((found - note.originalMidi) * keepFactor, -0.85, 0.85);
+            localMidi = displayMidi + dev;
+          }
+
+          const yMid = midiToY(localMidi);
+          // Organic pinched/flared end-caps matching Vovious sculpted blobs
+          const edgeDist = Math.min(u, 1 - u);
+          const taper = edgeDist < 0.12 ? 0.54 + 0.46 * Math.sin((edgeDist / 0.12) * (Math.PI / 2)) : 1.0;
+          // Gentle harmonic ripple blending pitch contour + amplitude
+          const halfH = Math.max(5.5, (0.34 + amp * 0.66) * maxHalfH * gainScale * taper);
+
+          const ty = yMid - halfH;
+          const by = yMid + halfH;
+          topPts.push({ x: px, y: ty });
+          botPts.push({ x: px, y: by });
+          if (ty < minY) minY = ty;
+          if (by > maxY) maxY = by;
+        }
+
+        // Smooth quadratic Bezier closed blob contour
         ctx.beginPath();
-        for (let i = 0; i < env.length; i++) {
-          const px = x1 + (i / Math.max(1, env.length - 1)) * w;
-          // Smooth organic pinch on edges like Vovious screenshot
-          const edgeShape = i === 0 || i === env.length - 1 ? 0.65 : 1;
-          const ampH = Math.max(7, (0.38 + env[i] * 0.62) * maxHalfH * gainScale * edgeShape);
-          if (i === 0) ctx.moveTo(px, yc - ampH);
-          else ctx.lineTo(px, yc - ampH);
+        ctx.moveTo(topPts[0].x, topPts[0].y);
+        for (let i = 1; i < topPts.length - 1; i++) {
+          const mx = (topPts[i].x + topPts[i + 1].x) / 2;
+          const my = (topPts[i].y + topPts[i + 1].y) / 2;
+          ctx.quadraticCurveTo(topPts[i].x, topPts[i].y, mx, my);
         }
-        for (let i = env.length - 1; i >= 0; i--) {
-          const px = x1 + (i / Math.max(1, env.length - 1)) * w;
-          const edgeShape = i === 0 || i === env.length - 1 ? 0.65 : 1;
-          const ampH = Math.max(7, (0.38 + env[i] * 0.62) * maxHalfH * gainScale * edgeShape);
-          ctx.lineTo(px, yc + ampH);
+        const topLast = topPts[topPts.length - 1];
+        ctx.lineTo(topLast.x, topLast.y);
+
+        // Soft vertical rounded right cap
+        const botLast = botPts[botPts.length - 1];
+        ctx.quadraticCurveTo(topLast.x + 2.5, (topLast.y + botLast.y) / 2, botLast.x, botLast.y);
+
+        for (let i = botPts.length - 2; i >= 1; i--) {
+          const mx = (botPts[i].x + botPts[i - 1].x) / 2;
+          const my = (botPts[i].y + botPts[i - 1].y) / 2;
+          ctx.quadraticCurveTo(botPts[i].x, botPts[i].y, mx, my);
         }
+        const botFirst = botPts[0];
+        ctx.lineTo(botFirst.x, botFirst.y);
+        // Soft vertical rounded left cap
+        ctx.quadraticCurveTo(topPts[0].x - 2.5, (topPts[0].y + botFirst.y) / 2, topPts[0].x, topPts[0].y);
         ctx.closePath();
 
-        const grad = ctx.createLinearGradient(0, yc - maxHalfH, 0, yc + maxHalfH);
+        // Rich vertical Vovious gradient fill
+        const grad = ctx.createLinearGradient(0, minY, 0, maxY);
         if (bypass) {
-          grad.addColorStop(0, 'rgba(148, 163, 184, 0.45)');
-          grad.addColorStop(1, 'rgba(100, 116, 139, 0.36)');
+          grad.addColorStop(0, 'rgba(148, 163, 184, 0.48)');
+          grad.addColorStop(0.5, 'rgba(113, 113, 122, 0.36)');
+          grad.addColorStop(1, 'rgba(82, 82, 91, 0.42)');
         } else {
           grad.addColorStop(0, color.top);
           grad.addColorStop(1, color.bottom);
@@ -451,40 +548,55 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         ctx.fill();
 
         if (isSelected) {
+          ctx.save();
+          ctx.shadowColor = 'rgba(255, 255, 255, 0.35)';
+          ctx.shadowBlur = 8;
           ctx.strokeStyle = '#FFFFFF';
           ctx.lineWidth = 1.9;
           ctx.stroke();
+          ctx.restore();
+        } else if (outOfScale) {
+          ctx.strokeStyle = 'rgba(251, 146, 60, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
         } else {
-          ctx.strokeStyle = bypass ? 'rgba(203, 213, 225, 0.45)' : 'rgba(255, 255, 255, 0.16)';
-          ctx.lineWidth = 0.9;
+          ctx.strokeStyle = bypass ? 'rgba(203, 213, 225, 0.4)' : 'rgba(255, 255, 255, 0.14)';
+          ctx.lineWidth = 0.85;
           ctx.stroke();
         }
 
         // Subtle horizontal pitch center line inside the blob (exact Vovious detail!)
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(x1 + 3, yc);
         ctx.lineTo(x2 - 3, yc);
         ctx.stroke();
 
+        // Selected edge grab ticks when using Main Tool
+        if (isSelected && activeTool === 'select' && w >= 26) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+          ctx.fillRect(x1 + 1.5, yc - 5, 2, 10);
+          ctx.fillRect(x2 - 3.5, yc - 5, 2, 10);
+        }
+
         // Optional note name + cents label
         if (showNoteLabels && w >= 38) {
           const label = midiToNoteName(displayMidi);
           const cents = Math.round((displayMidi - Math.round(displayMidi)) * 100);
           ctx.font = '500 10px "JetBrains Mono", monospace';
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
           ctx.fillText(
             cents !== 0 ? `${label} ${cents > 0 ? '+' : ''}${cents}` : label,
             x1 + 6,
-            yc - maxHalfH - 4
+            minY - 4
           );
         }
 
         // Formant shift subtle indicator strip when shifted
         if (Math.abs(note.formantShift) > 0.2) {
           ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
-          ctx.fillRect(x1 + 4, yc - maxHalfH + 1, Math.max(8, w - 8), 2.5);
+          ctx.fillRect(x1 + 5, minY + 1, Math.max(8, w - 10), 2.5);
         }
       }
     }
@@ -794,20 +906,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     drawMinimap();
   }, [drawMain, drawMinimap]);
 
-  // Hit test voiced notes
-  const hitTestNote = (x: number, y: number): { note: VocalNote; edge: 'body' | 'right' } | null => {
+  // Hit test voiced notes (body, left edge, right edge)
+  const hitTestNote = (x: number, y: number): { note: VocalNote; edge: 'body' | 'left' | 'right' } | null => {
     if (y < gridTop || x < KEY_RAIL_W) return null;
     for (let i = notes.length - 1; i >= 0; i--) {
       const n = notes[i];
       if (n.isUnvoiced) continue;
       const x1 = timeToX(n.startTime);
       const x2 = timeToX(n.endTime);
-      if (x < x1 - 4 || x > x2 + 7) continue;
+      if (x < x1 - 7 || x > x2 + 7) continue;
       const yc = midiToY(bypass ? n.originalMidi : n.targetMidi);
       const halfH = Math.max(12, rowHeight * 0.78);
       if (y >= yc - halfH && y <= yc + halfH) {
-        if (x >= x2 - 7 && x <= x2 + 7 && activeTool === 'select') {
-          return { note: n, edge: 'right' };
+        if (activeTool === 'select' && x2 - x1 > 18) {
+          if (x >= x1 - 7 && x <= x1 + 7) return { note: n, edge: 'left' };
+          if (x >= x2 - 7 && x <= x2 + 7) return { note: n, edge: 'right' };
         }
         return { note: n, edge: 'body' };
       }
@@ -881,9 +994,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         playAuditionTone(bypass ? note.originalMidi : note.targetMidi, 0.22, 0.14, refA4);
       }
 
-      if (edge === 'right') {
+      if (edge === 'left' || edge === 'right') {
         dragRef.current = {
           kind: 'note-resize',
+          side: edge,
           noteId: note.id,
           startClientX: e.clientX,
           initialNote: { ...note },
@@ -934,6 +1048,30 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const hit = hitTestNote(x, y);
       setHoverInfo(hit ? { note: hit.note, x, y } : null);
       setSplitCursorX(activeTool === 'split' && hit ? x : null);
+
+      if (x < KEY_RAIL_W && y >= gridTop) {
+        setHoverCursor('pointer');
+      } else if (x >= KEY_RAIL_W && y <= RULER_H) {
+        const cy1 = timeToX(cycleRange.start);
+        const cy2 = timeToX(cycleRange.end);
+        if (y >= RULER_H - CYCLE_BAR_H - 4 && (Math.abs(x - cy1) <= 7 || Math.abs(x - cy2) <= 7)) {
+          setHoverCursor('ew-resize');
+        } else if (y >= RULER_H - CYCLE_BAR_H - 4 && x >= cy1 && x <= cy2) {
+          setHoverCursor('grab');
+        } else {
+          setHoverCursor('text');
+        }
+      } else if (activeTool === 'split') {
+        setHoverCursor('crosshair');
+      } else if (activeTool === 'pitch' || activeTool === 'vibrato' || activeTool === 'formant' || activeTool === 'sibilance') {
+        setHoverCursor(hit ? 'ns-resize' : 'default');
+      } else if (activeTool === 'time') {
+        setHoverCursor(hit ? 'ew-resize' : 'default');
+      } else if (hit) {
+        setHoverCursor(hit.edge === 'left' || hit.edge === 'right' ? 'ew-resize' : 'move');
+      } else {
+        setHoverCursor('default');
+      }
       return;
     }
 
@@ -984,9 +1122,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
     if (drag.kind === 'note-resize') {
       const dt = (e.clientX - drag.startClientX) / pxPerSec;
-      const newEnd = clamp(drag.initialNote.endTime + dt, drag.initialNote.startTime + 0.06, duration);
       drag.changed = true;
-      onUpdateNotes(notesRef.current.map((n) => (n.id === drag.noteId ? { ...n, endTime: newEnd } : n)), false);
+      if (drag.side === 'left') {
+        const newStart = clamp(drag.initialNote.startTime + dt, 0, drag.initialNote.endTime - 0.06);
+        onUpdateNotes(notesRef.current.map((n) => (n.id === drag.noteId ? { ...n, startTime: newStart } : n)), false);
+      } else {
+        const newEnd = clamp(drag.initialNote.endTime + dt, drag.initialNote.startTime + 0.06, duration);
+        onUpdateNotes(notesRef.current.map((n) => (n.id === drag.noteId ? { ...n, endTime: newEnd } : n)), false);
+      }
       return;
     }
     if (drag.kind === 'note-param') {
@@ -1014,8 +1157,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     if (drag.kind === 'note-move') {
       const dy = drag.startClientY - e.clientY;
       const dx = e.clientX - drag.startClientX;
-      const deltaSt = activeTool === 'select' && Math.abs(dy) < 2 && Math.abs(dx) > 4 ? 0 : dy / rowHeight;
-      const deltaT = activeTool === 'select' && !e.shiftKey ? dx / pxPerSec : 0;
+      // Main Tool moves pitch & time freely; Pitch locks vertical; Time locks horizontal
+      const deltaSt = activeTool === 'time' ? 0 : dy / rowHeight;
+      const deltaT = activeTool === 'pitch' ? 0 : dx / pxPerSec;
 
       drag.changed = true;
       let auditionMidi: number | null = null;
@@ -1063,9 +1207,18 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = canvasRef.current!.getBoundingClientRect();
-    const hit = hitTestNote(e.clientX - rect.left, e.clientY - rect.top);
-    if (!hit || hit.note.isUnvoiced) return;
+    if (e.button !== 0 || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (x < KEY_RAIL_W) return;
+
+    const hit = y >= gridTop ? hitTestNote(x, y) : null;
+    if (!hit || hit.note.isUnvoiced) {
+      onDoubleClickPlayToggle(xToTime(x));
+      return;
+    }
+
     const n = hit.note;
     let patch: Partial<VocalNote>;
     if (doubleClickSnap === 'flatten') {
@@ -1158,14 +1311,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       <div ref={containerRef} className="relative flex-1 min-h-0 overflow-hidden">
         <canvas
           ref={canvasRef}
-          style={{ width: size.width, height: size.height }}
-          className={`block ${
-            activeTool === 'split'
-              ? 'cursor-crosshair'
-              : activeTool === 'pitch' || activeTool === 'vibrato' || activeTool === 'formant' || activeTool === 'sibilance'
-                ? 'cursor-ns-resize'
-                : 'cursor-default'
-          }`}
+          style={{ width: size.width, height: size.height, cursor: hoverCursor }}
+          className="block"
           onPointerDown={handleMainDown}
           onPointerMove={handleMainMove}
           onPointerUp={handleMainUp}
@@ -1268,6 +1415,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             >
               Formant +
             </button>
+            {selectedIds.size >= 2 && (
+              <button
+                type="button"
+                onClick={onQuickMergeSelected}
+                className="px-2 py-1 text-[11px] font-medium text-purple-300 hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
+              >
+                Gộp nốt (G)
+              </button>
+            )}
             <button
               type="button"
               onClick={onQuickResetSelected}
@@ -1288,6 +1444,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           onPointerDown={handleMinimapDown}
           onPointerMove={handleMinimapMove}
           onPointerUp={handleMinimapUp}
+          onDoubleClick={(e) => {
+            if (e.button !== 0 || !minimapRef.current) return;
+            const rect = minimapRef.current.getBoundingClientRect();
+            const t = clamp(((e.clientX - rect.left) / Math.max(1, size.width)) * duration, 0, duration);
+            onDoubleClickPlayToggle(t);
+          }}
         />
       </div>
     </div>

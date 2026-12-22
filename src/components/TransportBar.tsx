@@ -6,6 +6,8 @@ import {
   Equal,
   GitCommitHorizontal,
   Mic,
+  MousePointer2,
+  Music2,
   PanelRight,
   Play,
   Redo2,
@@ -50,6 +52,8 @@ interface TransportBarProps {
   onSelectStem: (stemId: string) => void;
   customFileName: string | null;
   onImportFile: (file: File) => void;
+  onImportBeat: (file: File) => void;
+  hasBeat: boolean;
   isRecording: boolean;
   onToggleRecord: () => void;
   isProcessing: boolean;
@@ -85,11 +89,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onSelectStem,
   customFileName,
   onImportFile,
+  onImportBeat,
+  hasBeat,
   isRecording,
   onToggleRecord,
   isProcessing,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const beatFileRef = useRef<HTMLInputElement>(null);
 
   return (
     <div className="shrink-0 h-11 px-3 bg-[#343437] border-b border-black/50 flex items-center justify-between gap-3 overflow-x-auto">
@@ -119,6 +126,13 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <span className="text-[11px] text-zinc-400">Mode</span>
           <div className="flex items-center bg-[#262629] rounded p-0.5 border border-black/40">
             <ModeBtn
+              title="Main Tool — Chuột thông minh (V)"
+              active={activeTool === 'select'}
+              onClick={() => onSelectTool('select')}
+            >
+              <MousePointer2 className="w-3.5 h-3.5" />
+            </ModeBtn>
+            <ModeBtn
               title="Cao độ (P)"
               active={activeTool === 'pitch'}
               onClick={() => onSelectTool('pitch')}
@@ -126,9 +140,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               <ArrowUpDown className="w-3.5 h-3.5" />
             </ModeBtn>
             <ModeBtn
-              title="Chọn & Thời gian (V)"
-              active={activeTool === 'select'}
-              onClick={() => onSelectTool('select')}
+              title="Thời gian / Dịch ngang (R)"
+              active={activeTool === 'time'}
+              onClick={() => onSelectTool('time')}
             >
               <ArrowLeftRight className="w-3.5 h-3.5" />
             </ModeBtn>
@@ -241,8 +255,26 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             e.target.value = '';
           }}
         />
-        <IconBtn title="Nhập file Audio" onClick={() => fileRef.current?.click()}>
+        <IconBtn title="Nhập file Vocal" onClick={() => fileRef.current?.click()}>
           <Upload className="w-3.5 h-3.5" />
+        </IconBtn>
+        <input
+          ref={beatFileRef}
+          type="file"
+          accept="audio/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onImportBeat(file);
+            e.target.value = '';
+          }}
+        />
+        <IconBtn
+          title={hasBeat ? 'Đổi beat nền (đã nạp)' : 'Nạp beat / instrumental nền'}
+          active={hasBeat}
+          onClick={() => beatFileRef.current?.click()}
+        >
+          <Music2 className={`w-3.5 h-3.5 ${hasBeat ? 'text-sky-300' : ''}`} />
         </IconBtn>
         <IconBtn
           title={isRecording ? 'Dừng thu âm' : 'Thu âm micro'}

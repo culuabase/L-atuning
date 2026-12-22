@@ -1,6 +1,7 @@
 export type EditorTool =
   | 'select'
   | 'pitch'
+  | 'time'
   | 'vibrato'
   | 'transition'
   | 'split'

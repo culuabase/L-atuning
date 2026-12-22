@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { analyzeAudioBuffer, splitVocalNote } from './audio/pitchDetector';
+import { analyzeAudioBuffer, mergeVocalNotes, splitVocalNote } from './audio/pitchDetector';
 import {
+  computeMacroTargetNotes,
   detectKeyAndScale,
   snapMidiToScale,
 } from './audio/musicTheory';
@@ -95,6 +96,8 @@ export default function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
+  const [beatFileName, setBeatFileName] = useState<string | null>(null);
+  const [beatVolumePct, setBeatVolumePct] = useState<number>(65);
   const [aiResult, setAiResult] = useState<AITuningResult | null>(null);
   const [aiPreviewActive, setAiPreviewActive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -102,9 +105,12 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const panNodeRef = useRef<StereoPannerNode | null>(null);
+  const beatGainRef = useRef<GainNode | null>(null);
   const rawBufferRef = useRef<AudioBuffer | null>(null);
+  const beatBufferRef = useRef<AudioBuffer | null>(null);
   const processedBufferRef = useRef<AudioBuffer | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const beatSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const playStartCtxTimeRef = useRef<number>(0);
   const playStartOffsetRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
@@ -128,13 +134,17 @@ export default function App() {
       const ctx = new AudioContext();
       const gain = ctx.createGain();
       const pan = ctx.createStereoPanner();
+      const beatGain = ctx.createGain();
       gain.gain.value = mainVoice.volumePct / 100;
       pan.pan.value = mainVoice.pan / 100;
+      beatGain.gain.value = beatVolumePct / 100;
       gain.connect(pan);
       pan.connect(ctx.destination);
+      beatGain.connect(ctx.destination);
       audioCtxRef.current = ctx;
       gainNodeRef.current = gain;
       panNodeRef.current = pan;
+      beatGainRef.current = beatGain;
     }
     if (audioCtxRef.current.state === 'suspended') {
       void audioCtxRef.current.resume();
@@ -143,10 +153,11 @@ export default function App() {
       ctx: audioCtxRef.current,
       gain: gainNodeRef.current!,
       pan: panNodeRef.current!,
+      beatGain: beatGainRef.current!,
     };
-  }, [mainVoice.pan, mainVoice.volumePct]);
+  }, [beatVolumePct, mainVoice.pan, mainVoice.volumePct]);
 
-  // Real-time Main Voice volume & pan updates without restarting playback!
+  // Real-time Main Voice & Backing Beat volume/pan updates without restarting playback!
   useEffect(() => {
     if (gainNodeRef.current && audioCtxRef.current) {
       gainNodeRef.current.gain.setTargetAtTime(mainVoice.volumePct / 100, audioCtxRef.current.currentTime, 0.02);
@@ -154,7 +165,10 @@ export default function App() {
     if (panNodeRef.current && audioCtxRef.current) {
       panNodeRef.current.pan.setTargetAtTime(mainVoice.pan / 100, audioCtxRef.current.currentTime, 0.02);
     }
-  }, [mainVoice.volumePct, mainVoice.pan]);
+    if (beatGainRef.current && audioCtxRef.current) {
+      beatGainRef.current.gain.setTargetAtTime(beatVolumePct / 100, audioCtxRef.current.currentTime, 0.02);
+    }
+  }, [beatVolumePct, mainVoice.volumePct, mainVoice.pan]);
 
   const stopPlayback = useCallback(() => {
     if (sourceNodeRef.current) {
@@ -166,6 +180,15 @@ export default function App() {
         // Already stopped
       }
       sourceNodeRef.current = null;
+    }
+    if (beatSourceRef.current) {
+      try {
+        beatSourceRef.current.stop();
+        beatSourceRef.current.disconnect();
+      } catch {
+        // Already stopped
+      }
+      beatSourceRef.current = null;
     }
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -180,12 +203,13 @@ export default function App() {
       if (!buf) return;
       stopPlayback();
 
-      const { ctx, gain } = ensureAudioGraph();
+      const { ctx, gain, beatGain } = ensureAudioGraph();
       const safeOffset = Math.max(0, Math.min(buf.duration - 0.02, startOffset));
       const src = ctx.createBufferSource();
       src.buffer = buf;
 
-      if (cycleRange.enabled && cycleRange.end > cycleRange.start + 0.1) {
+      const loopOn = cycleRange.enabled && cycleRange.end > cycleRange.start + 0.1;
+      if (loopOn) {
         src.loop = true;
         src.loopStart = cycleRange.start;
         src.loopEnd = Math.min(buf.duration, cycleRange.end);
@@ -195,6 +219,19 @@ export default function App() {
 
       src.connect(gain);
       src.start(0, safeOffset);
+
+      if (beatBufferRef.current && safeOffset < beatBufferRef.current.duration - 0.02) {
+        const beatSrc = ctx.createBufferSource();
+        beatSrc.buffer = beatBufferRef.current;
+        if (loopOn) {
+          beatSrc.loop = true;
+          beatSrc.loopStart = Math.min(beatBufferRef.current.duration - 0.05, cycleRange.start);
+          beatSrc.loopEnd = Math.min(beatBufferRef.current.duration, cycleRange.end);
+        }
+        beatSrc.connect(beatGain);
+        beatSrc.start(0, safeOffset);
+        beatSourceRef.current = beatSrc;
+      }
 
       sourceNodeRef.current = src;
       playStartCtxTimeRef.current = ctx.currentTime;
@@ -367,6 +404,36 @@ export default function App() {
     [bpm, ensureAudioGraph, loadAudioBuffer, showToast]
   );
 
+  const handleImportBeat = useCallback(
+    async (file: File) => {
+      try {
+        const arr = await file.arrayBuffer();
+        const { ctx } = ensureAudioGraph();
+        const decoded = await ctx.decodeAudioData(arr);
+        beatBufferRef.current = decoded;
+        setBeatFileName(file.name);
+        showToast(`Đã nạp beat nền: ${file.name}`);
+      } catch {
+        showToast('Không thể giải mã file beat. Hãy thử WAV hoặc MP3.');
+      }
+    },
+    [ensureAudioGraph, showToast]
+  );
+
+  const handleClearBeat = useCallback(() => {
+    if (beatSourceRef.current) {
+      try {
+        beatSourceRef.current.stop();
+        beatSourceRef.current.disconnect();
+      } catch {
+        // already stopped
+      }
+      beatSourceRef.current = null;
+    }
+    beatBufferRef.current = null;
+    setBeatFileName(null);
+  }, []);
+
   const handleToggleRecord = useCallback(async () => {
     if (isRecording && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
@@ -510,6 +577,62 @@ export default function App() {
     );
   }, [handleUpdateNotes, notes, selectedIds]);
 
+  const handleUpdateSelectedNotes = useCallback(
+    (patch: Partial<VocalNote>) => {
+      if (selectedIds.size === 0) return;
+      handleUpdateNotes(
+        notes.map((n) => (selectedIds.has(n.id) && !n.isUnvoiced ? { ...n, ...patch } : n)),
+        true
+      );
+    },
+    [handleUpdateNotes, notes, selectedIds]
+  );
+
+  const handleMergeSelectedNotes = useCallback(() => {
+    const toMerge = notes.filter((n) => selectedIds.has(n.id) && !n.isUnvoiced);
+    if (toMerge.length < 2) {
+      showToast('Hãy chọn ít nhất 2 nốt để gộp.');
+      return;
+    }
+    const merged = mergeVocalNotes(toMerge);
+    if (!merged) return;
+    const mergeIdSet = new Set(toMerge.map((n) => n.id));
+    const next = notes.filter((n) => !mergeIdSet.has(n.id));
+    next.push(merged);
+    next.sort((a, b) => a.startTime - b.startTime);
+    handleUpdateNotes(next, true);
+    setSelectedIds(new Set([merged.id]));
+    showToast(`Đã gộp ${toMerge.length} nốt thành 1.`);
+  }, [handleUpdateNotes, notes, selectedIds, showToast]);
+
+  const handleApplyQuickTune = useCallback(
+    (nextMacros: MacroTuningParams) => {
+      setMacros(nextMacros);
+      const effectiveScale: ScaleConfig = pitchMode === 'scale' ? scale : { root: scale.root, type: 'chromatic' };
+      const targetIds = selectedIds.size > 0 ? selectedIds : undefined;
+      handleUpdateNotes(computeMacroTargetNotes(notes, effectiveScale, nextMacros, targetIds), false);
+    },
+    [handleUpdateNotes, notes, pitchMode, scale, selectedIds]
+  );
+
+  const handleResetAllNotes = useCallback(() => {
+    setMacros(DEFAULT_MACROS);
+    handleUpdateNotes(
+      notes.map((n) => ({
+        ...n,
+        targetMidi: n.originalMidi,
+        vibratoScale: 1,
+        driftFlatten: 0,
+        transitionMs: 65,
+        formantShift: 0,
+        gainDb: 0,
+        sibilanceGainDb: 0,
+      })),
+      true
+    );
+    showToast('Đã đưa toàn bộ nốt về cao độ gốc.');
+  }, [handleUpdateNotes, notes, showToast]);
+
   const handleApplyAIResult = useCallback(
     (res: AITuningResult) => {
       const map = new Map(res.notes.map((n) => [n.id, n]));
@@ -547,7 +670,8 @@ export default function App() {
         notes,
         false,
         mainVoice.pitchShiftSt,
-        mainVoice.formantShiftSt
+        mainVoice.formantShiftSt,
+        { volumePct: mainVoice.volumePct, pan: mainVoice.pan }
       );
       const wavBlob = encodeAudioBufferToWav(rendered);
       const url = URL.createObjectURL(wavBlob);
@@ -564,7 +688,7 @@ export default function App() {
     } finally {
       setIsExporting(false);
     }
-  }, [activeStemId, customFileName, mainVoice.formantShiftSt, mainVoice.pitchShiftSt, notes, refreshNextExportTag, showToast]);
+  }, [activeStemId, customFileName, mainVoice.formantShiftSt, mainVoice.pan, mainVoice.pitchShiftSt, mainVoice.volumePct, notes, refreshNextExportTag, showToast]);
 
   const handleSeek = useCallback(
     (time: number) => {
@@ -573,6 +697,19 @@ export default function App() {
       if (isPlaying) startPlayback(clamped);
     },
     [duration, isPlaying, startPlayback]
+  );
+
+  const handleDoubleClickPlayToggle = useCallback(
+    (time: number) => {
+      if (isPlaying) {
+        stopPlayback();
+      } else {
+        const clamped = Math.max(0, Math.min(duration, time));
+        setCurrentTime(clamped);
+        startPlayback(clamped);
+      }
+    },
+    [duration, isPlaying, startPlayback, stopPlayback]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -602,21 +739,42 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && activeView === 'editor') {
+        e.preventDefault();
+        setSelectedIds(new Set(notes.filter((n) => !n.isUnvoiced).map((n) => n.id)));
       } else if (activeView === 'editor') {
         const k = e.key.toLowerCase();
         if (k === 'v') setActiveTool('select');
         else if (k === 'p') setActiveTool('pitch');
+        else if (k === 'r') setActiveTool('time');
         else if (k === 'm') setActiveTool('vibrato');
         else if (k === 't') setActiveTool('transition');
         else if (k === 's') setActiveTool('split');
         else if (k === 'f') setActiveTool('formant');
         else if (k === 'b') setActiveTool('sibilance');
         else if (k === 'l') setCycleRange((prev) => ({ ...prev, enabled: !prev.enabled }));
+        else if (k === 'g') handleMergeSelectedNotes();
+        else if (e.key === 'Escape') setSelectedIds(new Set());
+        else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
+          e.preventDefault();
+          handleResetSelectedNotes();
+        } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && selectedIds.size > 0) {
+          e.preventDefault();
+          const step = (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 0.1 : 1);
+          handleUpdateNotes(
+            notes.map((n) =>
+              selectedIds.has(n.id) && !n.isUnvoiced
+                ? { ...n, targetMidi: Math.max(36, Math.min(88, n.targetMidi + step)) }
+                : n
+            ),
+            true
+          );
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, handleRedo, handleTogglePlay, handleUndo]);
+  }, [activeView, handleMergeSelectedNotes, handleRedo, handleResetSelectedNotes, handleTogglePlay, handleUndo, handleUpdateNotes, notes, selectedIds]);
 
   return (
     <div
@@ -678,6 +836,8 @@ export default function App() {
             onSelectStem={(id) => void loadDemoStem(id)}
             customFileName={customFileName}
             onImportFile={(file) => void handleImportFile(file)}
+            onImportBeat={(file) => void handleImportBeat(file)}
+            hasBeat={Boolean(beatFileName)}
             isRecording={isRecording}
             onToggleRecord={() => void handleToggleRecord()}
             isProcessing={isProcessing}
@@ -720,11 +880,21 @@ export default function App() {
               onQuickFlattenSelected={handleQuickFlattenSelected}
               onQuickResetSelected={handleResetSelectedNotes}
               onQuickFormantStep={handleQuickFormantStep}
+              onQuickMergeSelected={handleMergeSelectedNotes}
+              isPlaying={isPlaying}
+              onDoubleClickPlayToggle={handleDoubleClickPlayToggle}
             />
 
             {inspectorOpen && (
               <InspectorPanel
                 notes={notes}
+                selectedIds={selectedIds}
+                onUpdateSelectedNotes={handleUpdateSelectedNotes}
+                onMergeSelected={handleMergeSelectedNotes}
+                onResetSelected={handleResetSelectedNotes}
+                macros={macros}
+                onApplyQuickTune={handleApplyQuickTune}
+                onResetAllNotes={handleResetAllNotes}
                 timeDisplayMode={timeDisplayMode}
                 onChangeTimeDisplay={setTimeDisplayMode}
                 beatsPerBar={beatsPerBar}
@@ -749,6 +919,10 @@ export default function App() {
                 onChangeDoubleClickSnap={setDoubleClickSnap}
                 mainVoice={mainVoice}
                 onChangeMainVoice={setMainVoice}
+                beatFileName={beatFileName}
+                beatVolumePct={beatVolumePct}
+                onChangeBeatVolume={setBeatVolumePct}
+                onClearBeat={handleClearBeat}
                 uiBrightness={uiBrightness}
                 onChangeUiBrightness={setUiBrightness}
                 previewSound={previewSound}

@@ -1,14 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, Check } from 'lucide-react';
+import { ChevronDown, Check, Link2, Music2, RotateCcw, Trash2, Wand2 } from 'lucide-react';
 import {
   NOTE_NAMES,
   SCALE_LABELS,
   detectTopScales,
+  midiToNoteName,
 } from '../audio/musicTheory';
 import { getAppVersion } from '../config/version';
 import {
   DoubleClickSnapMode,
   GridDivision,
+  MacroTuningParams,
   MainVoiceSettings,
   ScaleConfig,
   ScaleType,
@@ -18,6 +20,13 @@ import {
 
 interface InspectorPanelProps {
   notes: VocalNote[];
+  selectedIds: Set<string>;
+  onUpdateSelectedNotes: (patch: Partial<VocalNote>) => void;
+  onMergeSelected: () => void;
+  onResetSelected: () => void;
+  macros: MacroTuningParams;
+  onApplyQuickTune: (nextMacros: MacroTuningParams) => void;
+  onResetAllNotes: () => void;
   timeDisplayMode: TimeDisplayMode;
   onChangeTimeDisplay: (m: TimeDisplayMode) => void;
   beatsPerBar: number;
@@ -42,6 +51,10 @@ interface InspectorPanelProps {
   onChangeDoubleClickSnap: (m: DoubleClickSnapMode) => void;
   mainVoice: MainVoiceSettings;
   onChangeMainVoice: (mv: MainVoiceSettings) => void;
+  beatFileName: string | null;
+  beatVolumePct: number;
+  onChangeBeatVolume: (pct: number) => void;
+  onClearBeat: () => void;
   uiBrightness: number;
   onChangeUiBrightness: (val: number) => void;
   previewSound: boolean;
@@ -53,6 +66,13 @@ const SCALE_KEYS = Object.keys(SCALE_LABELS) as ScaleType[];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   notes,
+  selectedIds,
+  onUpdateSelectedNotes,
+  onMergeSelected,
+  onResetSelected,
+  macros,
+  onApplyQuickTune,
+  onResetAllNotes,
   timeDisplayMode,
   onChangeTimeDisplay,
   beatsPerBar,
@@ -77,6 +97,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeDoubleClickSnap,
   mainVoice,
   onChangeMainVoice,
+  beatFileName,
+  beatVolumePct,
+  onChangeBeatVolume,
+  onClearBeat,
   uiBrightness,
   onChangeUiBrightness,
   previewSound,
@@ -89,6 +113,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     () => (showDetected ? detectTopScales(notes, 5) : []),
     [notes, showDetected]
   );
+
+  const selectedVoiced = useMemo(
+    () => notes.filter((n) => selectedIds.has(n.id) && !n.isUnvoiced),
+    [notes, selectedIds]
+  );
+  const primaryNote = selectedVoiced[0] ?? null;
 
   return (
     <aside className="w-[264px] shrink-0 bg-[#303033] border-l border-black/55 flex flex-col overflow-y-auto text-[12px] text-zinc-200 select-none">
@@ -307,7 +337,131 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </section>
 
-      {/* Section: Main Voice (real-time global DSP!) */}
+      {/* Section: Quick Auto-Tune Macros */}
+      <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-semibold text-zinc-400">
+            Quick Tune {selectedVoiced.length > 0 ? `(${selectedVoiced.length})` : '(All)'}
+          </h3>
+          <button
+            type="button"
+            onClick={onResetAllNotes}
+            title="Đưa tất cả nốt về cao độ gốc"
+            className="text-[10px] text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCcw className="w-2.5 h-2.5" />
+            Reset
+          </button>
+        </div>
+
+        <VovSlider
+          label="Correct Pitch"
+          value={macros.correctionAmount}
+          min={0}
+          max={100}
+          step={1}
+          display={`${Math.round(macros.correctionAmount)} %`}
+          onChange={(v) => onApplyQuickTune({ ...macros, correctionAmount: v })}
+        />
+        <VovSlider
+          label="Smooth Drift"
+          value={macros.driftSmooth}
+          min={0}
+          max={100}
+          step={1}
+          display={`${Math.round(macros.driftSmooth)} %`}
+          onChange={(v) => onApplyQuickTune({ ...macros, driftSmooth: v })}
+        />
+        <VovSlider
+          label="Vibrato Keep"
+          value={macros.vibratoKeep}
+          min={0}
+          max={150}
+          step={1}
+          display={`${Math.round(macros.vibratoKeep)} %`}
+          onChange={(v) => onApplyQuickTune({ ...macros, vibratoKeep: v })}
+        />
+
+        <button
+          type="button"
+          onClick={() =>
+            onApplyQuickTune({
+              ...macros,
+              correctionAmount: 82,
+              driftSmooth: 45,
+              vibratoKeep: 88,
+            })
+          }
+          className="w-full h-7 rounded text-[11px] font-medium bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/40 text-orange-200 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+        >
+          <Wand2 className="w-3 h-3" />
+          Auto-Tune Tự Nhiên
+        </button>
+      </section>
+
+      {/* Section: Selected Note Editor (appears when 1+ voiced notes selected) */}
+      {primaryNote && (
+        <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5 bg-[#2A2A2E]/60">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[11px] font-semibold text-purple-300">
+              {selectedVoiced.length === 1
+                ? `Note · ${midiToNoteName(primaryNote.targetMidi)}`
+                : `${selectedVoiced.length} Notes Selected`}
+            </h3>
+            <div className="flex items-center gap-1">
+              {selectedVoiced.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={onMergeSelected}
+                  title="Gộp nốt đã chọn (G)"
+                  className="px-1.5 py-0.5 rounded bg-purple-500/25 hover:bg-purple-500/35 border border-purple-400/40 text-[10px] text-purple-200 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Link2 className="w-2.5 h-2.5" />
+                  Gộp
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onResetSelected}
+                title="Đưa nốt chọn về gốc (Delete)"
+                className="p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <VovSlider
+            label="Formant"
+            value={primaryNote.formantShift}
+            min={-12}
+            max={12}
+            step={0.5}
+            display={`${primaryNote.formantShift > 0 ? '+' : ''}${primaryNote.formantShift.toFixed(1)} st`}
+            onChange={(v) => onUpdateSelectedNotes({ formantShift: v })}
+          />
+          <VovSlider
+            label="Transition"
+            value={primaryNote.transitionMs}
+            min={0}
+            max={200}
+            step={5}
+            display={`${Math.round(primaryNote.transitionMs)} ms`}
+            onChange={(v) => onUpdateSelectedNotes({ transitionMs: v })}
+          />
+          <VovSlider
+            label="Note Gain"
+            value={primaryNote.gainDb}
+            min={-12}
+            max={12}
+            step={0.5}
+            display={`${primaryNote.gainDb > 0 ? '+' : ''}${primaryNote.gainDb.toFixed(1)} dB`}
+            onChange={(v) => onUpdateSelectedNotes({ gainDb: v })}
+          />
+        </section>
+      )}
+
+      {/* Section: Main Voice (real-time global DSP) */}
       <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5">
         <h3 className="text-[11px] font-semibold text-zinc-400">Main Voice</h3>
 
@@ -348,6 +502,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           onChange={(v) => onChangeMainVoice({ ...mainVoice, pan: v })}
         />
       </section>
+
+      {/* Section: Backing Beat Track (visible when a beat is loaded) */}
+      {beatFileName && (
+        <section className="px-3.5 py-3 border-b border-black/40 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-semibold text-sky-300 inline-flex items-center gap-1.5 truncate">
+              <Music2 className="w-3 h-3 shrink-0" />
+              <span className="truncate">{beatFileName}</span>
+            </h3>
+            <button
+              type="button"
+              onClick={onClearBeat}
+              title="Gỡ beat nền"
+              className="p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-rose-300 cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          </div>
+          <VovSlider
+            label="Beat Volume"
+            value={beatVolumePct}
+            min={0}
+            max={120}
+            step={1}
+            display={`${Math.round(beatVolumePct)} %`}
+            onChange={onChangeBeatVolume}
+          />
+        </section>
+      )}
 
       {/* Section: UI Brightness + Preview-Sound */}
       <section className="px-3.5 py-3 space-y-3">
