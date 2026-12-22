@@ -1,0 +1,62 @@
+name: Build LửaTuning VST3 (ARA 2)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'vst3-ara2/**'
+      - 'VERSION'
+      - '.github/workflows/build-vst3.yml'
+  workflow_dispatch:
+
+jobs:
+  read-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+
+  build-vst3:
+    needs: read-version
+    name: Build LuaTuning.vst3 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform_tag: Windows
+            cmake_args: '-G "Visual Studio 17 2022" -A x64'
+          - os: macos-latest
+            platform_tag: macOS
+            cmake_args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone JUCE 8
+        working-directory: vst3-ara2
+        run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Clone Celemony ARA 2 SDK
+        working-directory: vst3-ara2
+        run: git clone --recursive --depth 1 https://github.com/Celemony/ARA_SDK.git ARA_SDK
+
+      - name: Configure CMake
+        working-directory: vst3-ara2
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+
+      - name: Build VST3 Release
+        working-directory: vst3-ara2
+        run: cmake --build build --config Release --target LuaTuning_VST3 -j 4
+
+      - name: Upload Versioned VST3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuaTuning-VST3-ARA2-v${{ needs.read-version.outputs.version }}-${{ matrix.platform_tag }}
+          path: vst3-ara2/build/LuaTuning_artefacts/Release/VST3/LuaTuning.vst3
+          if-no-files-found: error

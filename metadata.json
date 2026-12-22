@@ -1,0 +1,6 @@
+{
+  "name": "Voxera Studio",
+  "description": "Phần mềm chỉnh sửa cao độ vocal thế hệ mới với Audio Engine PSOLA/Formant, AI Tuning tự động và kiến trúc VST3/ARA 2 tích hợp sâu cho Cubase.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
