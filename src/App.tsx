@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { analyzeAudioBuffer, mergeVocalNotes, splitVocalNote } from './audio/pitchDetector';
 import {
+  MidiRefNote,
+  encodeNotesToMidiBlob,
+  findReferenceMidiForNote,
+  parseMidiFile,
+} from './audio/midiParser';
+import {
   computeMacroTargetNotes,
   detectKeyAndScale,
   snapMidiToScale,
@@ -8,6 +14,7 @@ import {
 import { encodeAudioBufferToWav, renderProcessedBuffer } from './audio/psolaEngine';
 import { DEMO_STEMS, generateDemoVocalBuffer } from './audio/vocalSynth';
 import { AITuningView } from './components/AITuningView';
+import { AutoPitchDialog, AutoPitchParams } from './components/AutoPitchDialog';
 import { CubaseAraView } from './components/CubaseAraView';
 import { InspectorPanel } from './components/InspectorPanel';
 import { PitchCanvas } from './components/PitchCanvas';
@@ -98,8 +105,25 @@ export default function App() {
 
   const [beatFileName, setBeatFileName] = useState<string | null>(null);
   const [beatVolumePct, setBeatVolumePct] = useState<number>(65);
+  const [includeBeatInExport, setIncludeBeatInExport] = useState<boolean>(false);
+  const [abSlot, setAbSlot] = useState<'A' | 'B'>('A');
+  const abSnapshotsRef = useRef<{ A: VocalNote[] | null; B: VocalNote[] | null }>({
+    A: null,
+    B: null,
+  });
   const [aiResult, setAiResult] = useState<AITuningResult | null>(null);
   const [aiPreviewActive, setAiPreviewActive] = useState(false);
+  const [autoPitchOpen, setAutoPitchOpen] = useState(false);
+  const [autoPitchParams, setAutoPitchParams] = useState<AutoPitchParams>({
+    notesPct: 100,
+    amountPct: 86,
+    minNoteLengthSec: 0,
+    snapToScale: false,
+    snapToMidiRef: false,
+  });
+  const [midiRefNotes, setMidiRefNotes] = useState<MidiRefNote[]>([]);
+  const [midiRefFileName, setMidiRefFileName] = useState<string | null>(null);
+  const autoPitchSnapshotRef = useRef<VocalNote[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -351,6 +375,10 @@ export default function App() {
       setFuture([]);
       setAiResult(null);
       setAiPreviewActive(false);
+      abSnapshotsRef.current = { A: null, B: null };
+      setAbSlot('A');
+      autoPitchSnapshotRef.current = null;
+      setAutoPitchOpen(false);
 
       const detected = reAnalyzeBuffer(buffer, refA4);
       const detectedKey = options.scale ?? detectKeyAndScale(detected).scale;
@@ -633,6 +661,134 @@ export default function App() {
     showToast('Đã đưa toàn bộ nốt về cao độ gốc.');
   }, [handleUpdateNotes, notes, showToast]);
 
+  // Vovious Automatic Pitch Correction (live non-destructive preview from snapshot)
+  const applyAutoPitchFromSnapshot = useCallback(
+    (snapshot: VocalNote[], params: AutoPitchParams, midiRefs: MidiRefNote[]) => {
+      const targetIds = selectedIds.size > 0 ? selectedIds : null;
+      const notesFactor = params.notesPct / 100;
+      const amountFactor = params.amountPct / 100;
+      const pull = notesFactor * amountFactor;
+
+      return snapshot.map((orig) => {
+        if (orig.isUnvoiced) return orig;
+        if (targetIds && !targetIds.has(orig.id)) return orig;
+
+        const dur = orig.endTime - orig.startTime;
+        if (dur < params.minNoteLengthSec) return orig;
+
+        let targetRef = Math.round(orig.originalMidi);
+        if (params.snapToMidiRef && midiRefs.length > 0) {
+          const found = findReferenceMidiForNote(orig.startTime, orig.endTime, midiRefs);
+          if (found !== null) targetRef = found;
+          else if (params.snapToScale) targetRef = snapMidiToScale(orig.originalMidi, scale);
+        } else if (params.snapToScale) {
+          targetRef = snapMidiToScale(orig.originalMidi, scale);
+        }
+
+        const nextTarget = orig.originalMidi + (targetRef - orig.originalMidi) * pull;
+        const nextDrift = Math.min(1, orig.driftFlatten + (1 - orig.driftFlatten) * (amountFactor * 0.58 * notesFactor));
+        const nextVib = Math.max(0.12, orig.vibratoScale * (1 - amountFactor * 0.24 * notesFactor));
+
+        return {
+          ...orig,
+          targetMidi: nextTarget,
+          driftFlatten: nextDrift,
+          vibratoScale: nextVib,
+        };
+      });
+    },
+    [scale, selectedIds]
+  );
+
+  const handleToggleAutoPitch = useCallback(() => {
+    if (autoPitchOpen) {
+      // Cancel & restore snapshot
+      if (autoPitchSnapshotRef.current) {
+        setNotes(autoPitchSnapshotRef.current);
+        autoPitchSnapshotRef.current = null;
+      }
+      setAutoPitchOpen(false);
+      return;
+    }
+    const snapshot = notes.map((n) => ({ ...n }));
+    autoPitchSnapshotRef.current = snapshot;
+    const initParams: AutoPitchParams = {
+      ...autoPitchParams,
+      snapToScale: pitchMode === 'scale' || autoPitchParams.snapToScale,
+      snapToMidiRef: midiRefNotes.length > 0 ? autoPitchParams.snapToMidiRef : false,
+    };
+    setAutoPitchParams(initParams);
+    setNotes(applyAutoPitchFromSnapshot(snapshot, initParams, midiRefNotes));
+    setAutoPitchOpen(true);
+  }, [applyAutoPitchFromSnapshot, autoPitchOpen, autoPitchParams, midiRefNotes, notes, pitchMode]);
+
+  const handleChangeAutoPitchParams = useCallback(
+    (next: AutoPitchParams) => {
+      setAutoPitchParams(next);
+      if (autoPitchSnapshotRef.current) {
+        setNotes(applyAutoPitchFromSnapshot(autoPitchSnapshotRef.current, next, midiRefNotes));
+      }
+    },
+    [applyAutoPitchFromSnapshot, midiRefNotes]
+  );
+
+  const handleCancelAutoPitch = useCallback(() => {
+    if (autoPitchSnapshotRef.current) {
+      setNotes(autoPitchSnapshotRef.current);
+      autoPitchSnapshotRef.current = null;
+    }
+    setAutoPitchOpen(false);
+  }, []);
+
+  const handleOkAutoPitch = useCallback(() => {
+    const snap = autoPitchSnapshotRef.current;
+    autoPitchSnapshotRef.current = null;
+    if (snap) {
+      setHistory((prev) => [...prev.slice(-39), snap]);
+      setFuture([]);
+    }
+    setAutoPitchOpen(false);
+    const affected =
+      selectedIds.size > 0
+        ? selectedIds.size
+        : notes.filter((n) => !n.isUnvoiced && n.endTime - n.startTime >= autoPitchParams.minNoteLengthSec).length;
+    showToast(`Đã áp dụng Automatic Pitch Correction (${Math.round(autoPitchParams.amountPct)}%) cho ${affected} nốt.`);
+  }, [autoPitchParams.amountPct, autoPitchParams.minNoteLengthSec, notes, selectedIds.size, showToast]);
+
+  const handleImportMidiRef = useCallback(
+    async (file: File) => {
+      try {
+        const arr = await file.arrayBuffer();
+        const parsed = parseMidiFile(arr);
+        if (parsed.length === 0) {
+          showToast('Không tìm thấy nốt MIDI hợp lệ trong file.');
+          return;
+        }
+        setMidiRefNotes(parsed);
+        setMidiRefFileName(file.name);
+        const next: AutoPitchParams = { ...autoPitchParams, snapToMidiRef: true };
+        setAutoPitchParams(next);
+        if (autoPitchSnapshotRef.current) {
+          setNotes(applyAutoPitchFromSnapshot(autoPitchSnapshotRef.current, next, parsed));
+        }
+        showToast(`Đã nạp MIDI mẫu: ${file.name} (${parsed.length} nốt)`);
+      } catch {
+        showToast('Không thể đọc file MIDI này.');
+      }
+    },
+    [applyAutoPitchFromSnapshot, autoPitchParams, showToast]
+  );
+
+  const handleClearMidiRef = useCallback(() => {
+    setMidiRefNotes([]);
+    setMidiRefFileName(null);
+    const next: AutoPitchParams = { ...autoPitchParams, snapToMidiRef: false };
+    setAutoPitchParams(next);
+    if (autoPitchSnapshotRef.current) {
+      setNotes(applyAutoPitchFromSnapshot(autoPitchSnapshotRef.current, next, []));
+    }
+  }, [applyAutoPitchFromSnapshot, autoPitchParams]);
+
   const handleApplyAIResult = useCallback(
     (res: AITuningResult) => {
       const map = new Map(res.notes.map((n) => [n.id, n]));
@@ -659,36 +815,117 @@ export default function App() {
     [handleUpdateNotes, notes, showToast]
   );
 
+  const handleSwitchAbSlot = useCallback(
+    (nextSlot: 'A' | 'B') => {
+      if (nextSlot === abSlot) return;
+      abSnapshotsRef.current[abSlot] = notes.map((n) => ({ ...n }));
+      const stored = abSnapshotsRef.current[nextSlot];
+      if (stored && stored.length > 0) {
+        setNotes(stored.map((n) => ({ ...n })));
+        showToast(`Đã chuyển sang bản so sánh ${nextSlot}`);
+      } else {
+        abSnapshotsRef.current[nextSlot] = notes.map((n) => ({ ...n }));
+        showToast(`Đã sao chép sang bản so sánh ${nextSlot}`);
+      }
+      setAbSlot(nextSlot);
+    },
+    [abSlot, notes, showToast]
+  );
+
+  const handleQuantizeSelectedToGrid = useCallback(() => {
+    const secPerBeat = 60 / Math.max(40, bpm);
+    let step = secPerBeat;
+    if (gridDivision === '1/8') step = secPerBeat / 2;
+    else if (gridDivision === '1/16') step = secPerBeat / 4;
+    else if (gridDivision === '1/32') step = secPerBeat / 8;
+    else if (gridDivision === 'off') {
+      showToast('Hãy chọn độ chia Grid (1/4 – 1/32) trước khi căn nhịp.');
+      return;
+    }
+
+    const targets = selectedIds.size > 0 ? selectedIds : null;
+    let movedCount = 0;
+    const updated = notes.map((n) => {
+      if (n.isUnvoiced) return n;
+      if (targets && !targets.has(n.id)) return n;
+      const dur = n.endTime - n.startTime;
+      const quantizedStart = Math.max(0, Math.min(duration - dur, Math.round(n.startTime / step) * step));
+      if (Math.abs(quantizedStart - n.startTime) > 0.002) {
+        movedCount++;
+        return { ...n, startTime: quantizedStart, endTime: quantizedStart + dur };
+      }
+      return n;
+    });
+    if (movedCount === 0) {
+      showToast('Các nốt đã thẳng hàng với lưới nhịp.');
+      return;
+    }
+    handleUpdateNotes(updated, true);
+    showToast(`Đã căn nhịp ${movedCount} nốt theo lưới ${gridDivision}.`);
+  }, [bpm, duration, gridDivision, handleUpdateNotes, notes, selectedIds, showToast]);
+
+  const handleExportMidi = useCallback(() => {
+    const voicedCount = notes.filter((n) => !n.isUnvoiced).length;
+    if (voicedCount === 0) {
+      showToast('Chưa có nốt vocal để xuất MIDI.');
+      return;
+    }
+    const info = consumeNextExportVersion();
+    const midiBlob = encodeNotesToMidiBlob(notes, bpm, mainVoice.pitchShiftSt);
+    const url = URL.createObjectURL(midiBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    const baseName = customFileName ? customFileName.replace(/\.[^/.]+$/, '') : activeStemId;
+    a.download = `LuaTuning-${info.tag}-${baseName}.mid`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    refreshNextExportTag();
+    showToast(`Đã xuất LuaTuning-${info.tag}-${baseName}.mid (${voicedCount} nốt)`);
+  }, [activeStemId, bpm, customFileName, mainVoice.pitchShiftSt, notes, refreshNextExportTag, showToast]);
+
   const handleExportWav = useCallback(() => {
     const raw = rawBufferRef.current;
     if (!raw) return;
     setIsExporting(true);
     try {
       const info = consumeNextExportVersion();
+      const mixBeat = includeBeatInExport && beatBufferRef.current ? beatBufferRef.current : null;
       const rendered = renderProcessedBuffer(
         raw,
         notes,
         false,
         mainVoice.pitchShiftSt,
         mainVoice.formantShiftSt,
-        { volumePct: mainVoice.volumePct, pan: mainVoice.pan }
+        {
+          volumePct: mainVoice.volumePct,
+          pan: mainVoice.pan,
+          beatBuffer: mixBeat,
+          beatVolumePct: mixBeat ? beatVolumePct : 0,
+        }
       );
       const wavBlob = encodeAudioBufferToWav(rendered);
       const url = URL.createObjectURL(wavBlob);
       const a = document.createElement('a');
       a.href = url;
       const baseName = customFileName ? customFileName.replace(/\.[^/.]+$/, '') : activeStemId;
-      a.download = `LuaTuning-${info.tag}-${baseName}.wav`;
+      const suffix = mixBeat ? '-mix' : '';
+      a.download = `LuaTuning-${info.tag}-${baseName}${suffix}.wav`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       refreshNextExportTag();
-      showToast(`Đã xuất LuaTuning-${info.tag}-${baseName}.wav`);
+      showToast(
+        mixBeat
+          ? `Đã xuất vocal + beat LuaTuning-${info.tag}-${baseName}${suffix}.wav`
+          : `Đã xuất LuaTuning-${info.tag}-${baseName}.wav`
+      );
     } finally {
       setIsExporting(false);
     }
-  }, [activeStemId, customFileName, mainVoice.formantShiftSt, mainVoice.pan, mainVoice.pitchShiftSt, mainVoice.volumePct, notes, refreshNextExportTag, showToast]);
+  }, [activeStemId, beatVolumePct, customFileName, includeBeatInExport, mainVoice.formantShiftSt, mainVoice.pan, mainVoice.pitchShiftSt, mainVoice.volumePct, notes, refreshNextExportTag, showToast]);
 
   const handleSeek = useCallback(
     (time: number) => {
@@ -754,7 +991,14 @@ export default function App() {
         else if (k === 'b') setActiveTool('sibilance');
         else if (k === 'l') setCycleRange((prev) => ({ ...prev, enabled: !prev.enabled }));
         else if (k === 'g') handleMergeSelectedNotes();
-        else if (e.key === 'Escape') setSelectedIds(new Set());
+        else if (k === 'q') handleQuantizeSelectedToGrid();
+        else if (e.key === 'Escape') {
+          if (autoPitchOpen) handleCancelAutoPitch();
+          else setSelectedIds(new Set());
+        } else if (e.key === 'Enter' && autoPitchOpen) {
+          e.preventDefault();
+          handleOkAutoPitch();
+        }
         else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
           e.preventDefault();
           handleResetSelectedNotes();
@@ -774,7 +1018,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, handleMergeSelectedNotes, handleRedo, handleResetSelectedNotes, handleTogglePlay, handleUndo, handleUpdateNotes, notes, selectedIds]);
+  }, [activeView, autoPitchOpen, handleCancelAutoPitch, handleMergeSelectedNotes, handleOkAutoPitch, handleQuantizeSelectedToGrid, handleRedo, handleResetSelectedNotes, handleTogglePlay, handleUndo, handleUpdateNotes, notes, selectedIds]);
 
   return (
     <div
@@ -812,6 +1056,8 @@ export default function App() {
             onToggleCurve={() => setShowCurve((p) => !p)}
             showNoteLabels={showNoteLabels}
             onToggleNoteLabels={() => setShowNoteLabels((p) => !p)}
+            autoPitchOpen={autoPitchOpen}
+            onToggleAutoPitch={handleToggleAutoPitch}
             isPlaying={isPlaying}
             onTogglePlay={handleTogglePlay}
             onStop={() => {
@@ -824,6 +1070,8 @@ export default function App() {
             onToggleLoop={() => setCycleRange((prev) => ({ ...prev, enabled: !prev.enabled }))}
             bypass={bypass}
             onToggleBypass={() => setBypass((p) => !p)}
+            abSlot={abSlot}
+            onSwitchAbSlot={handleSwitchAbSlot}
             volumePct={mainVoice.volumePct}
             onChangeVolume={(volumePct) => setMainVoice((mv) => ({ ...mv, volumePct }))}
             inspectorOpen={inspectorOpen}
@@ -874,6 +1122,7 @@ export default function App() {
               onSeek={handleSeek}
               waveformPeaks={waveformPeaks}
               aiPreviewNotes={aiPreviewActive && aiResult ? aiResult.notes : null}
+              midiRefNotes={midiRefNotes}
               bypass={bypass}
               previewSound={previewSound}
               onQuickSnapSelected={handleQuickSnapSelected}
@@ -881,6 +1130,7 @@ export default function App() {
               onQuickResetSelected={handleResetSelectedNotes}
               onQuickFormantStep={handleQuickFormantStep}
               onQuickMergeSelected={handleMergeSelectedNotes}
+              onQuickQuantizeSelected={handleQuantizeSelectedToGrid}
               isPlaying={isPlaying}
               onDoubleClickPlayToggle={handleDoubleClickPlayToggle}
             />
@@ -922,15 +1172,52 @@ export default function App() {
                 beatFileName={beatFileName}
                 beatVolumePct={beatVolumePct}
                 onChangeBeatVolume={setBeatVolumePct}
+                includeBeatInExport={includeBeatInExport}
+                onToggleIncludeBeatInExport={() => setIncludeBeatInExport((p) => !p)}
                 onClearBeat={handleClearBeat}
                 uiBrightness={uiBrightness}
                 onChangeUiBrightness={setUiBrightness}
                 previewSound={previewSound}
                 onTogglePreviewSound={() => setPreviewSound((p) => !p)}
+                onAutoCycleSelected={() => {
+                  const sel = notes.filter((n) => selectedIds.has(n.id) && !n.isUnvoiced);
+                  const target = sel.length > 0 ? sel : notes.filter((n) => !n.isUnvoiced);
+                  if (target.length === 0) return;
+                  const start = Math.max(0, Math.min(...target.map((n) => n.startTime)) - 0.12);
+                  const end = Math.min(duration, Math.max(...target.map((n) => n.endTime)) + 0.12);
+                  setCycleRange({ start, end: Math.max(start + 0.25, end), enabled: true });
+                  showToast(
+                    sel.length > 0
+                      ? `Auto-Cycle: ${sel.length} nốt đang chọn`
+                      : 'Auto-Cycle: toàn bộ câu hát'
+                  );
+                }}
+                onExportMidi={handleExportMidi}
                 nextExportTag={nextExportTag}
               />
             )}
           </div>
+
+          {autoPitchOpen && (
+            <AutoPitchDialog
+              params={autoPitchParams}
+              scale={scale}
+              targetCount={
+                selectedIds.size > 0
+                  ? notes.filter((n) => selectedIds.has(n.id) && !n.isUnvoiced).length
+                  : notes.filter((n) => !n.isUnvoiced).length
+              }
+              selectedOnly={selectedIds.size > 0}
+              inspectorOpen={inspectorOpen}
+              midiRefFileName={midiRefFileName}
+              midiRefCount={midiRefNotes.length}
+              onChangeParams={handleChangeAutoPitchParams}
+              onImportMidiRef={(file) => void handleImportMidiRef(file)}
+              onClearMidiRef={handleClearMidiRef}
+              onCancel={handleCancelAutoPitch}
+              onOk={handleOkAutoPitch}
+            />
+          )}
         </div>
       )}
 

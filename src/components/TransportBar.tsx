@@ -16,6 +16,7 @@ import {
   SkipBack,
   SkipForward,
   Square,
+  Tag,
   Undo2,
   Upload,
 } from 'lucide-react';
@@ -31,6 +32,8 @@ interface TransportBarProps {
   onToggleCurve: () => void;
   showNoteLabels: boolean;
   onToggleNoteLabels: () => void;
+  autoPitchOpen: boolean;
+  onToggleAutoPitch: () => void;
   isPlaying: boolean;
   onTogglePlay: () => void;
   onStop: () => void;
@@ -40,6 +43,8 @@ interface TransportBarProps {
   onToggleLoop: () => void;
   bypass: boolean;
   onToggleBypass: () => void;
+  abSlot: 'A' | 'B';
+  onSwitchAbSlot: (slot: 'A' | 'B') => void;
   volumePct: number;
   onChangeVolume: (vol: number) => void;
   inspectorOpen: boolean;
@@ -68,6 +73,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onToggleCurve,
   showNoteLabels,
   onToggleNoteLabels,
+  autoPitchOpen,
+  onToggleAutoPitch,
   isPlaying,
   onTogglePlay,
   onStop,
@@ -77,6 +84,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onToggleLoop,
   bypass,
   onToggleBypass,
+  abSlot,
+  onSwitchAbSlot,
   volumePct,
   onChangeVolume,
   inspectorOpen,
@@ -99,7 +108,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const beatFileRef = useRef<HTMLInputElement>(null);
 
   return (
-    <div className="shrink-0 h-11 px-3 bg-[#343437] border-b border-black/50 flex items-center justify-between gap-3 overflow-x-auto">
+    <div className="shrink-0 h-11 px-3 bg-[#323034] border-b border-black/55 flex items-center justify-between gap-3 overflow-x-auto">
       {/* Left: Exact Vovious Transport + Mode + View + Notes + Edit */}
       <div className="flex items-center gap-3 shrink-0">
         {/* Transport Cluster */}
@@ -188,16 +197,23 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             >
               <Activity className="w-3.5 h-3.5" />
             </ModeBtn>
+            <ModeBtn
+              title="Hiện / Ẩn tên nốt và cents"
+              active={showNoteLabels}
+              onClick={onToggleNoteLabels}
+            >
+              <Tag className="w-3 h-3" />
+            </ModeBtn>
           </div>
         </div>
 
-        {/* Notes toggle */}
+        {/* Notes -> Vovious Automatic Pitch Correction Popover (±) */}
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-zinc-400">Notes</span>
           <ModeBtn
-            title="Hiện / Ẩn tên nốt và cents"
-            active={showNoteLabels}
-            onClick={onToggleNoteLabels}
+            title="Automatic Pitch Correction (±)"
+            active={autoPitchOpen}
+            onClick={onToggleAutoPitch}
             bordered
           >
             <span className="text-[12px] font-semibold leading-none">±</span>
@@ -211,14 +227,33 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             type="button"
             onClick={onToggleBypass}
             title="So sánh âm thanh gốc / đã chỉnh"
-            className={`px-2 py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+            className={`px-2 py-1 rounded-[3px] text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
               bypass
                 ? 'bg-orange-500/20 border-orange-500/60 text-orange-200'
-                : 'bg-[#262629] border-black/40 text-zinc-300 hover:text-white'
+                : 'bg-[#262629] border-black/45 text-zinc-300 hover:text-white'
             }`}
           >
             {bypass ? 'Original' : 'Tuned'}
           </button>
+
+          {/* A / B instant take comparison */}
+          <div className="flex items-center bg-[#262629] rounded-[3px] p-0.5 border border-black/45">
+            {(['A', 'B'] as const).map((slot) => (
+              <button
+                key={slot}
+                type="button"
+                onClick={() => onSwitchAbSlot(slot)}
+                title={`Chuyển bản so sánh ${slot} (tự lưu bản hiện tại)`}
+                className={`w-6 h-5 rounded-[2px] text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                  abSlot === slot
+                    ? 'bg-[#6c6a72] text-white'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                {slot}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -367,11 +402,11 @@ const ModeBtn: React.FC<{
     type="button"
     title={title}
     onClick={onClick}
-    className={`w-7 h-6 flex items-center justify-center rounded transition-colors cursor-pointer ${
-      bordered ? 'border border-black/40' : ''
+    className={`w-7 h-6 flex items-center justify-center rounded-[3px] transition-colors cursor-pointer ${
+      bordered ? 'border border-black/45' : ''
     } ${
       active
-        ? 'bg-[#4B4B51] text-white shadow-inner'
+        ? 'bg-[#6c6a72] text-white shadow-inner'
         : 'text-zinc-400 hover:text-zinc-100'
     }`}
   >

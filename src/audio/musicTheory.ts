@@ -148,23 +148,61 @@ export function snapMidiToScale(midi: number, scale: ScaleConfig): number {
 }
 
 /**
- * Vovious-authentic pitch-to-color mapping (Blue -> Indigo -> Violet -> Magenta -> Crimson).
+ * Vovious-authentic ultra-saturated pitch/expression color mapping:
+ * electric blue-indigo (#3E00FF) -> royal purple (#8A00C9) -> hot magenta (#D6007A) -> vivid crimson (#F50040).
  */
-export function midiToVoviousColor(midi: number): {
+export function midiToVoviousColor(
+  midi: number,
+  deviationIntensity = 0
+): {
   top: string;
+  mid: string;
   bottom: string;
   solid: string;
   border: string;
 } {
-  // Clamp around typical vocal range B2 (47) -> G5 (79)
-  const norm = Math.max(0, Math.min(1, (midi - 52) / 18));
-  // Hue sweeps from ~252 (electric blue-indigo) -> ~285 (purple) -> ~320 (magenta) -> ~350 (vivid crimson)
-  const hue = 248 + norm * 102;
+  // Clamp around typical vocal register C3 (48) -> A4 (69) -> G5 (79)
+  const pitchNorm = Math.max(0, Math.min(1, (midi - 53) / 17));
+  // Expressive/unstable notes subtly warm toward magenta/crimson just like Vovious
+  const exprShift = Math.max(0, Math.min(1, deviationIntensity)) * 0.48;
+  const t = Math.max(0, Math.min(1, pitchNorm * 0.62 + exprShift * 0.85));
+
+  // Piecewise RGB interpolation matching Vovious reference hues cleanly
+  const stops: Array<[number, number, number, number]> = [
+    [0.0, 62, 0, 255],   // electric blue-indigo (#3E00FF)
+    [0.32, 92, 0, 240],  // vivid blue-violet (#5C00F0)
+    [0.58, 146, 0, 198], // royal purple (#9200C6)
+    [0.80, 206, 0, 134], // hot magenta (#CE0086)
+    [1.0, 242, 0, 66],   // vivid crimson-pink (#F20042)
+  ];
+
+  let r = 146;
+  let g = 0;
+  let b = 198;
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const c = stops[i + 1];
+    if (t >= a[0] && t <= c[0]) {
+      const u = (t - a[0]) / Math.max(1e-5, c[0] - a[0]);
+      r = Math.round(a[1] + (c[1] - a[1]) * u);
+      g = Math.round(a[2] + (c[2] - a[2]) * u);
+      b = Math.round(a[3] + (c[3] - a[3]) * u);
+      break;
+    }
+  }
+
+  const rHi = Math.min(255, r + 14);
+  const gHi = Math.min(255, g + 10);
+  const bHi = Math.min(255, b + 12);
+  const rLo = Math.max(0, r - 18);
+  const bLo = Math.max(0, b - 16);
+
   return {
-    top: `hsla(${hue.toFixed(0)}, 88%, 56%, 0.88)`,
-    bottom: `hsla(${(hue + 8).toFixed(0)}, 92%, 44%, 0.82)`,
-    solid: `hsl(${hue.toFixed(0)}, 88%, 58%)`,
-    border: `hsla(${hue.toFixed(0)}, 95%, 74%, 0.72)`,
+    top: `rgba(${rHi}, ${gHi}, ${bHi}, 0.92)`,
+    mid: `rgba(${r}, ${g}, ${b}, 0.95)`,
+    bottom: `rgba(${rLo}, ${g}, ${bLo}, 0.92)`,
+    solid: `rgb(${r}, ${g}, ${b})`,
+    border: `rgba(${Math.min(255, r + 48)}, ${Math.min(255, g + 35)}, ${Math.min(255, b + 40)}, 0.65)`,
   };
 }
 

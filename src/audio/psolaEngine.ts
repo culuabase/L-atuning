@@ -73,6 +73,8 @@ export interface ExportMixOptions {
   volumePct?: number; // 0..150
   pan?: number; // -100..+100
   normalize?: boolean;
+  beatBuffer?: AudioBuffer | null;
+  beatVolumePct?: number; // 0..120
 }
 
 /**
@@ -91,7 +93,10 @@ export function renderProcessedBuffer(
   const len = source.length;
   const pan = exportMix?.pan ?? 0;
   const volScale = (exportMix?.volumePct ?? 100) / 100;
-  const isStereoOut = Math.abs(pan) > 0.5;
+  const beatBuf = exportMix?.beatBuffer ?? null;
+  const beatScale = (exportMix?.beatVolumePct ?? 0) / 100;
+  const hasStereoBeat = Boolean(beatBuf && beatBuf.numberOfChannels >= 2);
+  const isStereoOut = Math.abs(pan) > 0.5 || hasStereoBeat;
 
   const ctx = new OfflineAudioContext(isStereoOut ? 2 : 1, len, sampleRate);
   const outBuf = ctx.createBuffer(isStereoOut ? 2 : 1, len, sampleRate);
@@ -209,12 +214,49 @@ export function renderProcessedBuffer(
     const rGain = Math.sin(panAngle);
     const outL = outBuf.getChannelData(0);
     const outR = outBuf.getChannelData(1);
+    const beatL = beatBuf ? beatBuf.getChannelData(0) : null;
+    const beatR = beatBuf ? beatBuf.getChannelData(Math.min(1, beatBuf.numberOfChannels - 1)) : null;
+    const beatRatio = beatBuf ? beatBuf.sampleRate / sampleRate : 1;
+    let maxMixPeak = 0;
+
     for (let i = 0; i < len; i++) {
-      outL[i] = work[i] * lGain;
-      outR[i] = work[i] * rGain;
+      let l = work[i] * lGain;
+      let r = work[i] * rGain;
+      if (beatL && beatR && beatScale > 0) {
+        const bp = i * beatRatio;
+        l += readLinear(beatL, bp) * beatScale;
+        r += readLinear(beatR, bp) * beatScale;
+      }
+      outL[i] = l;
+      outR[i] = r;
+      const p = Math.max(Math.abs(l), Math.abs(r));
+      if (p > maxMixPeak) maxMixPeak = p;
+    }
+    if (maxMixPeak > 0.96) {
+      const s = 0.95 / maxMixPeak;
+      for (let i = 0; i < len; i++) {
+        outL[i] *= s;
+        outR[i] *= s;
+      }
     }
   } else {
-    outBuf.getChannelData(0).set(work);
+    const outM = outBuf.getChannelData(0);
+    if (beatBuf && beatScale > 0) {
+      const beatM = beatBuf.getChannelData(0);
+      const beatRatio = beatBuf.sampleRate / sampleRate;
+      let maxMixPeak = 0;
+      for (let i = 0; i < len; i++) {
+        const v = work[i] + readLinear(beatM, i * beatRatio) * beatScale;
+        outM[i] = v;
+        if (Math.abs(v) > maxMixPeak) maxMixPeak = Math.abs(v);
+      }
+      if (maxMixPeak > 0.96) {
+        const s = 0.95 / maxMixPeak;
+        for (let i = 0; i < len; i++) outM[i] *= s;
+      }
+    } else {
+      outM.set(work);
+    }
   }
 
   return outBuf;

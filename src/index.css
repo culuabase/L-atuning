@@ -73,20 +73,66 @@
     box-shadow: 0 0 0 1px rgba(20, 184, 166, 0.45);
   }
 
+  /* Vovious authentic matte recessed slider (thin dark groove + crisp white round thumb) */
+  input[type='range'].vov-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 9999px;
+    background: #1e1c20;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type='range'].vov-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 11px;
+    height: 11px;
+    border-radius: 9999px;
+    background: #eceaf0;
+    border: 1px solid rgba(0, 0, 0, 0.55);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    transition: transform 90ms ease, background-color 90ms ease;
+  }
+
+  input[type='range'].vov-slider::-webkit-slider-thumb:hover {
+    background: #ffffff;
+    transform: scale(1.12);
+  }
+
+  input[type='range'].vov-slider::-moz-range-thumb {
+    width: 11px;
+    height: 11px;
+    border-radius: 9999px;
+    background: #eceaf0;
+    border: 1px solid rgba(0, 0, 0, 0.55);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  }
+
+  input[type='range'].vov-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: #1e1c20;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+  }
+
   /* Subtle dark scrollbars */
   ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
   }
   ::-webkit-scrollbar-track {
-    background: #0e1014;
+    background: #232125;
   }
   ::-webkit-scrollbar-thumb {
-    background: #272d38;
-    border-radius: 4px;
+    background: #525056;
+    border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #374050;
+    background: #6c6a71;
   }
 }
 
@@ -94,3 +140,4 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+
