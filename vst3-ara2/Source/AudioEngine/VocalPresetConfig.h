@@ -1,7 +1,7 @@
 #pragma once
 
 namespace voxera::config {
-    inline constexpr const char* kPluginVersion        = "1.1.0";
+    inline constexpr const char* kPluginVersion = "1.1.1";
     inline constexpr int         kDefaultKeyRoot       = 0;       // C
     inline constexpr const char* kDefaultScaleName     = "major";
     inline constexpr float       kSessionBpm           = 108.0f;

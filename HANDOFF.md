@@ -1,7 +1,7 @@
 # LửaTuning — Project Handoff Guide (Continue from GitHub)
 
 - **Product Name:** LửaTuning (Next-gen Vocal Pitch Editor, AI Tuning & Cubase ARA 2 Plugin)
-- **Current Version: `v1.1.0`**
+- **Current Version: `v1.1.1`**
 - **Last Updated: `2026-12-22`**
 - **Primary Language:** Vietnamese UI with standard pro-audio English terms (`Pitch`, `Formant`, `Vibrato`, `Drift`, `Sibilance`, `Cents`, `Scale`, `ARA 2`, `VST3`).
 
