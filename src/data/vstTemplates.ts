@@ -603,11 +603,8 @@ jobs:
           - os: windows-latest
             artifact_name: LuaTuning-VST3-ARA2-${displayTag}-Windows
             cmake_args: '-G "Visual Studio 17 2022" -A x64'
-          - os: macos-latest
-            artifact_name: LuaTuning-VST3-ARA2-${displayTag}-macOS
-            cmake_args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Clone JUCE 8.0.4
         run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
       - name: Clone Celemony ARA 2 SDK (2.2.0 for JUCE 8.0.4)
@@ -619,7 +616,7 @@ jobs:
       - name: List built artifacts
         shell: bash
         run: find build/LuaTuning_artefacts -maxdepth 4 -print || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: \${{ matrix.artifact_name }}
           path: build/LuaTuning_artefacts/**/VST3/LuaTuning.vst3
@@ -632,8 +629,8 @@ Gói mã nguồn đầy đủ (14 files) được xuất tự động từ **L�
 
 ## Build tự động trên GitHub (không cần cài Visual Studio / Xcode)
 1. Push thư mục này lên repository GitHub.
-2. Vào tab **Actions**, GitHub sẽ tự biên dịch \`LuaTuning.vst3\` với **JUCE 8.0.4 + ARA SDK 2.2.0** cho cả **Windows** và **macOS**, tên gói \`LuaTuning-VST3-ARA2-${displayTag}-Windows/macOS\`.
-3. Chép file \`.vst3\` vào thư mục VST3 của máy tính, mở Cubase → **Audio → Extensions → LửaTuning**.
+2. Vào tab **Actions**, GitHub sẽ tự biên dịch \`LuaTuning.vst3\` với **JUCE 8.0.4 + ARA SDK 2.2.0** cho **Windows (x64)**, tên gói \`LuaTuning-VST3-ARA2-${displayTag}-Windows\`.
+3. Chép file \`.vst3\` vào \`C:\\Program Files\\Common Files\\VST3\\\`, mở Cubase → **Audio → Extensions → LửaTuning**.
 `;
 
   return [
@@ -649,7 +646,7 @@ Gói mã nguồn đầy đủ (14 files) được xuất tự động từ **L�
     { path: 'Source/AudioEngine/PitchDetector.cpp', language: 'cpp', summary: 'Thuật toán YIN nội suy parabol C++20', content: pitchDetectorCpp },
     { path: 'Source/AudioEngine/PSOLAShifter.h', language: 'cpp', summary: 'Header Dual-Path TD-PSOLA shifter', content: psolaH },
     { path: 'Source/AudioEngine/PSOLAShifter.cpp', language: 'cpp', summary: 'Dual-Path TD-PSOLA + Formant Tilt shifter', content: psolaCpp },
-    { path: '.github/workflows/build-vst3.yml', language: 'yaml', summary: `GitHub Actions build Windows/macOS (${displayTag})`, content: workflowYaml },
+    { path: '.github/workflows/build-vst3.yml', language: 'yaml', summary: `GitHub Actions build Windows x64 (${displayTag})`, content: workflowYaml },
     { path: 'README_CUBASE_ARA.md', language: 'markdown', summary: 'Hướng dẫn build & kích hoạt trong Cubase', content: readme },
   ];
 }

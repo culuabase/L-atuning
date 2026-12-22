@@ -55,7 +55,7 @@
 ### Automation & Auto-Versioning
 - `scripts/bump-version.mjs` — Updates `VERSION`, `package.json`, `src/config/version.json`, `vst3-ara2/CMakeLists.txt`, `vst3-ara2/Source/AudioEngine/VocalPresetConfig.h`, and `HANDOFF.md` in one atomic command (`node scripts/bump-version.mjs patch|minor|major`).
 - `.github/workflows/build-web.yml` — Typechecks and builds the web app on push/PR.
-- `.github/workflows/build-vst3.yml` — Automatically clones JUCE 8.0.4 + Celemony `ARA_SDK`, builds Release **Windows** & **macOS** `LuaTuning.vst3`, and uploads versioned artifacts (`LuaTuning-VST3-ARA2-vX.Y.Z-Windows/macOS`).
+- `.github/workflows/build-vst3.yml` — Automatically clones JUCE 8.0.4 + Celemony `ARA_SDK` (`releases/2.2.0`), builds Release **Windows (x64)** `LuaTuning.vst3`, and uploads versioned artifacts (`LuaTuning-VST3-ARA2-vX.Y.Z-Windows`).
 - `.github/workflows/auto-version.yml` — Optional push-triggered patch version bumper (commits `[skip ci]` + creates `vX.Y.Z` tag so every push increments cleanly).
 
 ---
