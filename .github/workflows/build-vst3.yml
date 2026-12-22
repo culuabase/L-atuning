@@ -38,13 +38,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Clone JUCE 8
+      - name: Clone JUCE 8.0.4
         working-directory: vst3-ara2
         run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
 
-      - name: Clone Celemony ARA 2 SDK
+      - name: Clone Celemony ARA 2 SDK (2.2.0 for JUCE 8.0.4)
         working-directory: vst3-ara2
-        run: git clone --recursive --depth 1 https://github.com/Celemony/ARA_SDK.git ARA_SDK
+        run: git clone --recursive --depth 1 --branch releases/2.2.0 https://github.com/Celemony/ARA_SDK.git ARA_SDK
 
       - name: Configure CMake
         working-directory: vst3-ara2
@@ -54,9 +54,13 @@ jobs:
         working-directory: vst3-ara2
         run: cmake --build build --config Release --target LuaTuning_VST3 -j 4
 
+      - name: List built artifacts
+        shell: bash
+        run: find vst3-ara2/build/LuaTuning_artefacts -maxdepth 4 -print || true
+
       - name: Upload Versioned VST3 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: LuaTuning-VST3-ARA2-v${{ needs.read-version.outputs.version }}-${{ matrix.platform_tag }}
-          path: vst3-ara2/build/LuaTuning_artefacts/Release/VST3/LuaTuning.vst3
+          path: vst3-ara2/build/LuaTuning_artefacts/**/VST3/LuaTuning.vst3
           if-no-files-found: error

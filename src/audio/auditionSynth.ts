@@ -16,17 +16,17 @@ function getCtx(): AudioContext {
  * Plays a warm, brief formant-filtered vocal reference tone when clicking piano keys
  * or dragging a note blob vertically.
  */
-export function playAuditionTone(midi: number, durationSec = 0.28, volume = 0.16): void {
+export function playAuditionTone(midi: number, durationSec = 0.28, volume = 0.16, refA4 = 440): void {
   try {
     const ctx = getCtx();
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(midiToFreq(midi), now);
+    osc.frequency.setValueAtTime(midiToFreq(midi, refA4), now);
 
     const oscHarm = ctx.createOscillator();
     oscHarm.type = 'sawtooth';
-    oscHarm.frequency.setValueAtTime(midiToFreq(midi), now);
+    oscHarm.frequency.setValueAtTime(midiToFreq(midi, refA4), now);
 
     const harmGain = ctx.createGain();
     harmGain.gain.value = 0.22;

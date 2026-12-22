@@ -14,15 +14,22 @@ export const SCALE_INTERVALS: Record<ScaleType, number[]> = {
 };
 
 export const SCALE_LABELS: Record<ScaleType, string> = {
-  major: 'Trưởng (Major)',
-  minor: 'Thứ tự nhiên (Minor)',
-  harmonic_minor: 'Thứ hòa thanh (Harmonic)',
-  pentatonic_major: 'Ngũ cung trưởng',
-  pentatonic_minor: 'Ngũ cung thứ',
+  major: 'Major',
+  minor: 'Minor',
+  harmonic_minor: 'Harmonic Minor',
+  pentatonic_major: 'Pentatonic Maj',
+  pentatonic_minor: 'Pentatonic Min',
   dorian: 'Dorian',
   mixolydian: 'Mixolydian',
-  chromatic: 'Chromatic (Tự do)',
+  chromatic: 'Chromatic',
 };
+
+export interface DetectedScaleCandidate {
+  scale: ScaleConfig;
+  label: string;
+  confidence: number; // 0..1
+  inScaleRatio: number; // 0..1 of total voiced duration
+}
 
 export const TUNING_PRESETS: TuningPreset[] = [
   {
@@ -41,7 +48,7 @@ export const TUNING_PRESETS: TuningPreset[] = [
   {
     id: 'studio-clean',
     name: 'Phòng thu sạch',
-    description: 'Chính xác chuẩn thương mại như Melodyne/Vovious chỉnh tay kỹ.',
+    description: 'Chính xác chuẩn thương mại như Vovious/Melodyne chỉnh kỹ.',
     macros: {
       correctionAmount: 90,
       driftSmooth: 62,
@@ -92,13 +99,13 @@ export const TUNING_PRESETS: TuningPreset[] = [
   },
 ];
 
-export function midiToFreq(midi: number): number {
-  return 440 * Math.pow(2, (midi - 69) / 12);
+export function midiToFreq(midi: number, refA4 = 440): number {
+  return refA4 * Math.pow(2, (midi - 69) / 12);
 }
 
-export function freqToMidi(freq: number): number {
-  if (freq <= 0) return 0;
-  return 69 + 12 * Math.log2(freq / 440);
+export function freqToMidi(freq: number, refA4 = 440): number {
+  if (freq <= 0 || refA4 <= 0) return 0;
+  return 69 + 12 * Math.log2(freq / refA4);
 }
 
 export function midiToNoteName(midi: number): string {
@@ -140,8 +147,25 @@ export function snapMidiToScale(midi: number, scale: ScaleConfig): number {
   return best;
 }
 
-export function centsBetween(aMidi: number, bMidi: number): number {
-  return (aMidi - bMidi) * 100;
+/**
+ * Vovious-authentic pitch-to-color mapping (Blue -> Indigo -> Violet -> Magenta -> Crimson).
+ */
+export function midiToVoviousColor(midi: number): {
+  top: string;
+  bottom: string;
+  solid: string;
+  border: string;
+} {
+  // Clamp around typical vocal range B2 (47) -> G5 (79)
+  const norm = Math.max(0, Math.min(1, (midi - 52) / 18));
+  // Hue sweeps from ~252 (electric blue-indigo) -> ~285 (purple) -> ~320 (magenta) -> ~350 (vivid crimson)
+  const hue = 248 + norm * 102;
+  return {
+    top: `hsla(${hue.toFixed(0)}, 88%, 56%, 0.88)`,
+    bottom: `hsla(${(hue + 8).toFixed(0)}, 92%, 44%, 0.82)`,
+    solid: `hsl(${hue.toFixed(0)}, 88%, 58%)`,
+    border: `hsla(${hue.toFixed(0)}, 95%, 74%, 0.72)`,
+  };
 }
 
 export function formatScaleName(scale: ScaleConfig): string {
@@ -149,30 +173,31 @@ export function formatScaleName(scale: ScaleConfig): string {
 }
 
 /**
- * Real pitch-class duration histogram key/scale auto-detector (Krumhansl-inspired).
+ * Ranks top K matching keys/scales using Krumhansl-Schmuckler correlation combined with
+ * actual in-scale duration coverage (matching Vovious "Show Detected Scales").
  */
-export function detectKeyAndScale(notes: VocalNote[]): {
-  scale: ScaleConfig;
-  confidence: number;
-} {
-  const pitched = notes.filter((n) => !n.isUnvoiced && n.endTime - n.startTime > 0.05);
+export function detectTopScales(notes: VocalNote[], topK = 6): DetectedScaleCandidate[] {
+  const pitched = notes.filter((n) => !n.isUnvoiced && n.endTime - n.startTime > 0.04);
   if (pitched.length === 0) {
-    return { scale: { root: 0, type: 'major' }, confidence: 0 };
+    return [
+      { scale: { root: 0, type: 'major' }, label: 'C Major', confidence: 0, inScaleRatio: 0 },
+    ];
   }
 
   const histogram = new Array<number>(12).fill(0);
-  let totalWeight = 0;
-
+  let totalDur = 0;
   for (const n of pitched) {
-    const dur = Math.max(0.05, n.endTime - n.startTime);
+    const dur = Math.max(0.04, n.endTime - n.startTime);
     const pc = ((Math.round(n.originalMidi) % 12) + 12) % 12;
     histogram[pc] += dur;
-    totalWeight += dur;
+    totalDur += dur;
   }
 
-  // Krumhansl-Schmuckler major & minor profiles
-  const majorProfile = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-  const minorProfile = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+  const profiles: Record<'major' | 'minor' | 'harmonic_minor', number[]> = {
+    major: [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    minor: [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    harmonic_minor: [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 2.20, 4.10],
+  };
 
   const correlate = (profile: number[], root: number) => {
     let meanH = 0;
@@ -183,7 +208,6 @@ export function detectKeyAndScale(notes: VocalNote[]): {
     }
     meanH /= 12;
     meanP /= 12;
-
     let num = 0;
     let denH = 0;
     let denP = 0;
@@ -197,33 +221,38 @@ export function detectKeyAndScale(notes: VocalNote[]): {
     return denH > 0 && denP > 0 ? num / Math.sqrt(denH * denP) : 0;
   };
 
-  let bestScore = -2;
-  let bestRoot = 0;
-  let bestType: ScaleType = 'major';
-
-  for (let root = 0; root < 12; root++) {
-    const maj = correlate(majorProfile, root);
-    if (maj > bestScore) {
-      bestScore = maj;
-      bestRoot = root;
-      bestType = 'major';
+  const candidates: DetectedScaleCandidate[] = [];
+  (['major', 'minor', 'harmonic_minor'] as const).forEach((type) => {
+    for (let root = 0; root < 12; root++) {
+      const corr = correlate(profiles[type], root);
+      const scale: ScaleConfig = { root, type };
+      let inScaleDur = 0;
+      for (let pc = 0; pc < 12; pc++) {
+        if (isPitchClassInScale(pc, scale)) inScaleDur += histogram[pc];
+      }
+      const inScaleRatio = totalDur > 0 ? inScaleDur / totalDur : 0;
+      const confidence = Math.max(0, Math.min(0.99, ((corr + 1) / 2) * 0.62 + inScaleRatio * 0.38));
+      candidates.push({
+        scale,
+        label: formatScaleName(scale),
+        confidence,
+        inScaleRatio,
+      });
     }
-    const min = correlate(minorProfile, root);
-    if (min > bestScore) {
-      bestScore = min;
-      bestRoot = root;
-      bestType = 'minor';
-    }
-  }
+  });
 
-  const confidence = Math.max(0.25, Math.min(0.99, (bestScore + 1) / 2));
-  void totalWeight;
-  return { scale: { root: bestRoot, type: bestType }, confidence };
+  candidates.sort((a, b) => b.confidence - a.confidence);
+  return candidates.slice(0, topK);
 }
 
-/**
- * Computes effective note target pitch applying macro settings cleanly (deterministic DSP).
- */
+export function detectKeyAndScale(notes: VocalNote[]): {
+  scale: ScaleConfig;
+  confidence: number;
+} {
+  const top = detectTopScales(notes, 1)[0];
+  return { scale: top.scale, confidence: top.confidence };
+}
+
 export function computeMacroTargetNotes(
   notes: VocalNote[],
   scale: ScaleConfig,
@@ -240,7 +269,6 @@ export function computeMacroTargetNotes(
     if (onlyIds && onlyIds.size > 0 && !onlyIds.has(note.id)) return note;
 
     const snapped = snapMidiToScale(note.originalMidi, scale);
-    // Subtle deterministic musical humanization so chords/phrases breathe naturally
     const jitter = humanize > 0 ? Math.sin(idx * 2.17 + note.startTime * 5.3) * 0.08 * humanize : 0;
     const blendedTarget = note.originalMidi + (snapped - note.originalMidi) * amt + jitter;
 
@@ -263,10 +291,10 @@ export function formatTimecode(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
 }
 
-export function formatBarBeat(seconds: number, bpm: number): string {
+export function formatBarBeat(seconds: number, bpm: number, beatsPerBar = 4): string {
   const beats = (Math.max(0, seconds) * bpm) / 60;
-  const bar = Math.floor(beats / 4) + 1;
-  const beat = Math.floor(beats % 4) + 1;
+  const bar = Math.floor(beats / beatsPerBar) + 1;
+  const beat = Math.floor(beats % beatsPerBar) + 1;
   const sub = Math.floor((beats - Math.floor(beats)) * 4) + 1;
   return `${bar}.${beat}.${sub}`;
 }

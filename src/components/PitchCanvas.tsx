@@ -1,43 +1,48 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  AudioWaveform,
-  GitFork,
-  Magnet,
-  Minus,
-  MousePointer2,
-  MoveVertical,
-  Plus,
-  RotateCcw,
-  Scissors,
-  Waves,
-  Wind,
-} from 'lucide-react';
 import { playAuditionTone } from '../audio/auditionSynth';
 import {
-  isBlackKey,
   isPitchClassInScale,
   midiToFreq,
   midiToNoteName,
+  midiToVoviousColor,
   snapMidiToScale,
 } from '../audio/musicTheory';
 import {
   AISuggestionNote,
+  CycleRange,
+  DoubleClickSnapMode,
   EditorTool,
+  GridDivision,
+  PitchPoint,
   ScaleConfig,
-  SnapMode,
+  TimeDisplayMode,
   VocalNote,
 } from '../types/vocal';
 
 interface PitchCanvasProps {
   notes: VocalNote[];
+  continuousCurve: PitchPoint[];
   selectedIds: Set<string>;
   onSelectIds: (ids: Set<string>) => void;
   onUpdateNotes: (notes: VocalNote[], commitHistory: boolean) => void;
   onSplitNote: (noteId: string, splitTime: number) => void;
   activeTool: EditorTool;
-  onSelectTool: (tool: EditorTool) => void;
-  snapMode: SnapMode;
   scale: ScaleConfig;
+  pitchMode: 'chromatic' | 'scale';
+  showScaleColors: boolean;
+  snapToSemitones: boolean;
+  doubleClickSnap: DoubleClickSnapMode;
+  showBlobs: boolean;
+  showCurve: boolean;
+  showNoteLabels: boolean;
+  timeDisplayMode: TimeDisplayMode;
+  beatsPerBar: number;
+  gridDivision: GridDivision;
+  snapCycle: boolean;
+  cycleRange: CycleRange;
+  onChangeCycleRange: (range: CycleRange) => void;
+  refA4: number;
+  uiBrightness: number; // -30..+30
   duration: number;
   bpm: number;
   currentTime: number;
@@ -45,43 +50,41 @@ interface PitchCanvasProps {
   waveformPeaks: number[];
   aiPreviewNotes: AISuggestionNote[] | null;
   bypass: boolean;
+  previewSound: boolean;
   onQuickSnapSelected: () => void;
   onQuickFlattenSelected: () => void;
   onQuickResetSelected: () => void;
   onQuickFormantStep: (delta: number) => void;
 }
 
-const KEY_RAIL_W = 64;
+const KEY_RAIL_W = 52;
 const RULER_H = 38;
-const SIBILANCE_LANE_H = 34;
-const GRID_TOP = RULER_H + SIBILANCE_LANE_H;
-const MIN_MIDI = 45; // A2
-const MAX_MIDI = 79; // G5
+const CYCLE_BAR_H = 12;
+const MINIMAP_H = 74;
+const MIN_MIDI = 44; // G#2
+const MAX_MIDI = 80; // G#5
 
-const DOCK_TOOLS: {
-  id: EditorTool;
-  label: string;
-  keyHint: string;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { id: 'select', label: 'Chọn', keyHint: 'V', icon: MousePointer2 },
-  { id: 'pitch', label: 'Cao độ', keyHint: 'P', icon: MoveVertical },
-  { id: 'vibrato', label: 'Ngân', keyHint: 'M', icon: Waves },
-  { id: 'transition', label: 'Luyến', keyHint: 'T', icon: GitFork },
-  { id: 'split', label: 'Cắt', keyHint: 'S', icon: Scissors },
-  { id: 'formant', label: 'Formant', keyHint: 'F', icon: AudioWaveform },
-  { id: 'sibilance', label: 'Hơi thở', keyHint: 'B', icon: Wind },
-];
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
 
-type HandleKind = 'body' | 'right' | 'formant' | 'gain' | 'transition' | 'vibrato';
+function shiftHexLight(baseRgb: [number, number, number], deltaPct: number): string {
+  const f = 1 + deltaPct / 100;
+  const r = clamp(Math.round(baseRgb[0] * f), 10, 95);
+  const g = clamp(Math.round(baseRgb[1] * f), 10, 95);
+  const b = clamp(Math.round(baseRgb[2] * f), 10, 98);
+  return `rgb(${r},${g},${b})`;
+}
 
 type DragState =
   | { kind: 'playhead' }
+  | { kind: 'cycle-move'; startTime: number; origStart: number; origEnd: number }
+  | { kind: 'cycle-left' }
+  | { kind: 'cycle-right' }
   | { kind: 'marquee'; startX: number; startY: number; curX: number; curY: number }
   | { kind: 'pan'; startX: number; startY: number; origScrollX: number; origScrollY: number }
   | {
       kind: 'note-move';
-      noteIds: string[];
       startClientX: number;
       startClientY: number;
       initial: Map<string, VocalNote>;
@@ -98,22 +101,40 @@ type DragState =
   | {
       kind: 'note-param';
       param: 'vibrato' | 'transition' | 'formant' | 'sibilance';
-      noteIds: string[];
       startClientY: number;
       initial: Map<string, VocalNote>;
       changed: boolean;
     };
 
+type MinimapDrag =
+  | { kind: 'pan'; startX: number; origScrollX: number }
+  | { kind: 'left'; origEndTime: number }
+  | { kind: 'right'; origStartTime: number };
+
 export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   notes,
+  continuousCurve,
   selectedIds,
   onSelectIds,
   onUpdateNotes,
   onSplitNote,
   activeTool,
-  onSelectTool,
-  snapMode,
   scale,
+  pitchMode,
+  showScaleColors,
+  snapToSemitones,
+  doubleClickSnap,
+  showBlobs,
+  showCurve,
+  showNoteLabels,
+  timeDisplayMode,
+  beatsPerBar,
+  gridDivision,
+  snapCycle,
+  cycleRange,
+  onChangeCycleRange,
+  refA4,
+  uiBrightness,
   duration,
   bpm,
   currentTime,
@@ -121,6 +142,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   waveformPeaks,
   aiPreviewNotes,
   bypass,
+  previewSound,
   onQuickSnapSelected,
   onQuickFlattenSelected,
   onQuickResetSelected,
@@ -128,24 +150,22 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [size, setSize] = useState({ width: 1000, height: 560 });
-  const [pxPerSec, setPxPerSec] = useState(148);
-  const [rowHeight, setRowHeight] = useState(23);
+  const minimapRef = useRef<HTMLCanvasElement>(null);
+
+  const [size, setSize] = useState({ width: 1000, height: 520 });
+  const [pxPerSec, setPxPerSec] = useState(215);
+  const [rowHeight, setRowHeight] = useState(32);
   const [scrollX, setScrollX] = useState(0);
-  const [scrollY, setScrollY] = useState(110);
-  const [hoverInfo, setHoverInfo] = useState<{
-    note: VocalNote;
-    handle: HandleKind;
-    x: number;
-    y: number;
-  } | null>(null);
-  const [splitCursor, setSplitCursor] = useState<{ noteId: string; time: number; x: number } | null>(
-    null
-  );
+  const [scrollY, setScrollY] = useState(300);
+  const [hoverInfo, setHoverInfo] = useState<{ note: VocalNote; x: number; y: number } | null>(null);
+  const [splitCursorX, setSplitCursorX] = useState<number | null>(null);
+
   const dragRef = useRef<DragState | null>(null);
+  const minimapDragRef = useRef<MinimapDrag | null>(null);
   const notesRef = useRef(notes);
   notesRef.current = notes;
 
+  // Responsive canvas sizing
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -159,50 +179,73 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    const voiced = notes.filter((n) => !n.isUnvoiced);
+  const gridTop = RULER_H;
+  const viewW = Math.max(120, size.width - KEY_RAIL_W);
+  const viewH = Math.max(180, size.height - gridTop);
+  const maxScrollX = Math.max(0, duration * pxPerSec - viewW + 40);
+  const maxScrollY = Math.max(0, (MAX_MIDI - MIN_MIDI + 1) * rowHeight - viewH);
+
+  // Auto-center vocal range vertically when stem duration changes
+  const centerViewVertically = useCallback(() => {
+    const voiced = notesRef.current.filter((n) => !n.isUnvoiced);
     if (voiced.length === 0) return;
-    const avgMidi = voiced.reduce((sum, n) => sum + n.originalMidi, 0) / voiced.length;
-    const totalH = (MAX_MIDI - MIN_MIDI + 1) * rowHeight;
+    const avgMidi = voiced.reduce((s, n) => s + (bypass ? n.originalMidi : n.targetMidi), 0) / voiced.length;
     const avgY = (MAX_MIDI - avgMidi) * rowHeight;
-    const viewH = Math.max(200, size.height - GRID_TOP);
-    setScrollY(Math.max(0, Math.min(totalH - viewH, avgY - viewH / 2)));
+    setScrollY(clamp(avgY - viewH / 2, 0, Math.max(0, (MAX_MIDI - MIN_MIDI + 1) * rowHeight - viewH)));
+  }, [bypass, rowHeight, viewH]);
+
+  useEffect(() => {
+    centerViewVertically();
+    setScrollX(0);
   }, [duration]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const timeToX = useCallback(
-    (t: number) => KEY_RAIL_W + (t * pxPerSec - scrollX),
-    [pxPerSec, scrollX]
-  );
-
+  const timeToX = useCallback((t: number) => KEY_RAIL_W + (t * pxPerSec - scrollX), [pxPerSec, scrollX]);
   const xToTime = useCallback(
-    (x: number) => Math.max(0, Math.min(duration, (x - KEY_RAIL_W + scrollX) / pxPerSec)),
+    (x: number) => clamp((x - KEY_RAIL_W + scrollX) / pxPerSec, 0, duration),
     [duration, pxPerSec, scrollX]
   );
-
   const midiToY = useCallback(
-    (midi: number) => GRID_TOP + (MAX_MIDI - midi) * rowHeight - scrollY,
-    [rowHeight, scrollY]
+    (midi: number) => gridTop + (MAX_MIDI - midi) * rowHeight - scrollY,
+    [gridTop, rowHeight, scrollY]
   );
-
   const yToMidi = useCallback(
-    (y: number) => MAX_MIDI - (y - GRID_TOP + scrollY) / rowHeight,
-    [rowHeight, scrollY]
+    (y: number) => MAX_MIDI - (y - gridTop + scrollY) / rowHeight,
+    [gridTop, rowHeight, scrollY]
   );
 
-  const getNoteGeometry = useCallback(
-    (note: VocalNote) => {
-      const x1 = timeToX(note.startTime);
-      const x2 = timeToX(note.endTime);
-      const w = Math.max(10, x2 - x1);
-      const displayMidi = bypass ? note.originalMidi : note.targetMidi;
-      const yc = midiToY(displayMidi);
-      const maxHalfH = Math.max(8, rowHeight * 0.68);
-      return { x1, x2, w, xc: (x1 + x2) / 2, yc, maxHalfH, displayMidi };
+  const gridStepSec = useCallback(() => {
+    const secPerBeat = 60 / Math.max(40, bpm);
+    switch (gridDivision) {
+      case '1/4':
+        return secPerBeat;
+      case '1/8':
+        return secPerBeat / 2;
+      case '1/16':
+        return secPerBeat / 4;
+      case '1/32':
+        return secPerBeat / 8;
+      default:
+        return 0;
+    }
+  }, [bpm, gridDivision]);
+
+  const snapTime = useCallback(
+    (t: number) => {
+      const step = gridStepSec();
+      if (!snapCycle || step <= 0) return clamp(t, 0, duration);
+      return clamp(Math.round(t / step) * step, 0, duration);
     },
-    [bypass, midiToY, rowHeight, timeToX]
+    [duration, gridStepSec, snapCycle]
   );
 
-  const draw = useCallback(() => {
+  // Vovious matte charcoal palette modulated live by UI Brightness slider!
+  const bgCanvas = shiftHexLight([52, 52, 56], uiBrightness);
+  const bgRail = shiftHexLight([46, 46, 49], uiBrightness);
+  const bgRuler = shiftHexLight([44, 44, 47], uiBrightness);
+  const bgDarkRow = shiftHexLight([44, 44, 48], uiBrightness);
+
+  // Main Canvas Render
+  const drawMain = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
@@ -214,36 +257,38 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const { width, height } = size;
 
-    // 1. Studio matte charcoal background
-    ctx.fillStyle = '#0D0F13';
+    // 1. Canvas matte background
+    ctx.fillStyle = bgCanvas;
     ctx.fillRect(0, 0, width, height);
 
-    // 2. Piano-roll pitch grid clipped below sibilance lane
     ctx.save();
     ctx.beginPath();
-    ctx.rect(KEY_RAIL_W, GRID_TOP, width - KEY_RAIL_W, height - GRID_TOP);
+    ctx.rect(KEY_RAIL_W, gridTop, width - KEY_RAIL_W, height - gridTop);
     ctx.clip();
 
+    // 2. Horizontal pitch lanes (optional Show Scale Colors)
     for (let m = MIN_MIDI; m <= MAX_MIDI; m++) {
       const yTop = midiToY(m + 0.5);
-      if (yTop > height || yTop + rowHeight < GRID_TOP) continue;
+      if (yTop > height || yTop + rowHeight < gridTop) continue;
 
-      const inScale = isPitchClassInScale(m, scale);
-      const isRoot = ((m - scale.root) % 12 + 12) % 12 === 0;
-      const black = isBlackKey(m);
-
-      if (isRoot) {
-        ctx.fillStyle = 'rgba(249, 115, 22, 0.065)';
-      } else if (!inScale) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
-      } else if (black) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.014)';
-      } else {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.028)';
+      if (showScaleColors && scale.type !== 'chromatic') {
+        const inScale = isPitchClassInScale(m, scale);
+        const isRoot = ((m - scale.root) % 12 + 12) % 12 === 0;
+        if (isRoot) {
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.14)';
+        } else if (inScale) {
+          ctx.fillStyle = 'rgba(139, 92, 246, 0.08)';
+        } else {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+        }
+        ctx.fillRect(KEY_RAIL_W, yTop, width - KEY_RAIL_W, rowHeight);
+      } else if (m % 12 === 0) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+        ctx.fillRect(KEY_RAIL_W, yTop, width - KEY_RAIL_W, rowHeight);
       }
-      ctx.fillRect(KEY_RAIL_W, yTop, width - KEY_RAIL_W, rowHeight);
 
-      ctx.strokeStyle = isRoot ? 'rgba(249, 115, 22, 0.18)' : 'rgba(255, 255, 255, 0.04)';
+      // Crisp hairline row divider (exact Vovious look)
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.38)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(KEY_RAIL_W, Math.round(yTop + rowHeight) + 0.5);
@@ -251,47 +296,77 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.stroke();
     }
 
-    // Vertical beat & bar grid
+    // 3. Background translucent ghost waveform silhouette (signature Vovious depth!)
+    if (waveformPeaks.length > 1 && duration > 0) {
+      const midY = gridTop + (height - gridTop) * 0.46;
+      const maxAmpH = Math.min(200, (height - gridTop) * 0.38);
+
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < waveformPeaks.length; i++) {
+        const t = (i / (waveformPeaks.length - 1)) * duration;
+        const x = timeToX(t);
+        if (x < KEY_RAIL_W - 10 || x > width + 10) continue;
+        const h = waveformPeaks[i] * maxAmpH;
+        if (!started) {
+          ctx.moveTo(x, midY - h);
+          started = true;
+        } else {
+          ctx.lineTo(x, midY - h);
+        }
+      }
+      for (let i = waveformPeaks.length - 1; i >= 0; i--) {
+        const t = (i / (waveformPeaks.length - 1)) * duration;
+        const x = timeToX(t);
+        if (x < KEY_RAIL_W - 10 || x > width + 10) continue;
+        const h = waveformPeaks[i] * maxAmpH;
+        ctx.lineTo(x, midY + h);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.055)';
+      ctx.fill();
+    }
+
+    // 4. Vertical beat & grid lines
     const secPerBeat = 60 / Math.max(40, bpm);
-    const totalBeats = Math.ceil(duration / secPerBeat) + 4;
-    for (let b = 0; b <= totalBeats; b++) {
-      const t = b * secPerBeat;
-      const x = timeToX(t);
-      if (x < KEY_RAIL_W - 2 || x > width + 2) continue;
-      const isBar = b % 4 === 0;
-      ctx.strokeStyle = isBar ? 'rgba(255, 255, 255, 0.095)' : 'rgba(255, 255, 255, 0.032)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(x) + 0.5, GRID_TOP);
-      ctx.lineTo(Math.round(x) + 0.5, height);
-      ctx.stroke();
+    const step = gridStepSec();
+    if (timeDisplayMode === 'beats') {
+      const subStep = step > 0 ? step : secPerBeat;
+      const count = Math.ceil(duration / subStep) + 4;
+      for (let i = 0; i <= count; i++) {
+        const t = i * subStep;
+        const x = timeToX(t);
+        if (x < KEY_RAIL_W - 2 || x > width + 2) continue;
+        const beatPos = t / secPerBeat;
+        const isBar = Math.abs(beatPos % beatsPerBar) < 0.01 || Math.abs((beatPos % beatsPerBar) - beatsPerBar) < 0.01;
+        const isBeat = Math.abs(beatPos - Math.round(beatPos)) < 0.01;
+        ctx.strokeStyle = isBar
+          ? 'rgba(0, 0, 0, 0.55)'
+          : isBeat
+            ? 'rgba(0, 0, 0, 0.34)'
+            : 'rgba(255, 255, 255, 0.035)';
+        ctx.lineWidth = isBar ? 1.2 : 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + 0.5, gridTop);
+        ctx.lineTo(Math.round(x) + 0.5, height);
+        ctx.stroke();
+      }
+    } else {
+      const tStep = 0.5;
+      for (let t = 0; t <= duration + 1; t += tStep) {
+        const x = timeToX(t);
+        if (x < KEY_RAIL_W - 2 || x > width + 2) continue;
+        const isSec = Math.abs(t - Math.round(t)) < 0.01;
+        ctx.strokeStyle = isSec ? 'rgba(0, 0, 0, 0.45)' : 'rgba(255, 255, 255, 0.04)';
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + 0.5, gridTop);
+        ctx.lineTo(Math.round(x) + 0.5, height);
+        ctx.stroke();
+      }
     }
 
-    // Vovious-style smooth glide connectors between adjacent voiced notes
+    // 5. AI Preview ghost outlines if active
     const sorted = [...notes].sort((a, b) => a.startTime - b.startTime);
-    ctx.strokeStyle = bypass ? 'rgba(148, 163, 184, 0.32)' : 'rgba(249, 115, 22, 0.42)';
-    ctx.lineWidth = 1.7;
-    for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i - 1];
-      const curr = sorted[i];
-      if (prev.isUnvoiced || curr.isUnvoiced) continue;
-      if (curr.startTime - prev.endTime > 0.28) continue;
-
-      const x1 = timeToX(prev.endTime);
-      const y1 = midiToY(bypass ? prev.originalMidi : prev.targetMidi);
-      const x2 = timeToX(curr.startTime);
-      const y2 = midiToY(bypass ? curr.originalMidi : curr.targetMidi);
-      if (x2 < KEY_RAIL_W || x1 > width) continue;
-
-      const cpFactor = Math.max(0.1, Math.min(0.9, curr.transitionMs / 160));
-      const cpX = x1 + (x2 - x1) * (0.2 + cpFactor * 0.6);
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.bezierCurveTo(cpX, y1, x2 - (x2 - x1) * 0.2, y2, x2, y2);
-      ctx.stroke();
-    }
-
-    // AI Preview ghost outlines
     if (aiPreviewNotes && aiPreviewNotes.length > 0) {
       const aiMap = new Map(aiPreviewNotes.map((a) => [a.id, a]));
       for (const note of sorted) {
@@ -301,445 +376,484 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         const x1 = timeToX(note.startTime);
         const x2 = timeToX(note.endTime);
         const y = midiToY(sugg.recommendedTargetMidi);
-        const blobH = rowHeight * 0.72;
         if (x2 < KEY_RAIL_W || x1 > width) continue;
-
         ctx.save();
-        ctx.strokeStyle = 'rgba(20, 184, 166, 0.88)';
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.9)';
         ctx.setLineDash([4, 3]);
-        ctx.lineWidth = 1.5;
-        ctx.fillStyle = 'rgba(20, 184, 166, 0.11)';
+        ctx.lineWidth = 1.6;
+        ctx.fillStyle = 'rgba(20, 184, 166, 0.14)';
         ctx.beginPath();
-        ctx.roundRect(x1, y - blobH / 2, Math.max(8, x2 - x1), blobH, 5);
+        ctx.roundRect(x1, y - rowHeight * 0.36, Math.max(8, x2 - x1), rowHeight * 0.72, 6);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
       }
     }
 
-    // Voiced note blobs (Vovious sleek waveform + direct on-note smart handles)
-    for (const note of sorted) {
-      if (note.isUnvoiced) continue;
-      const { x1, x2, w, xc, yc, maxHalfH, displayMidi } = getNoteGeometry(note);
-      if (x2 < KEY_RAIL_W - 24 || x1 > width + 24) continue;
+    // 6. Vovious Vibrant Pitch-Mapped Note Blobs
+    if (showBlobs) {
+      for (const note of sorted) {
+        if (note.isUnvoiced) continue;
+        const x1 = timeToX(note.startTime);
+        const x2 = timeToX(note.endTime);
+        const w = Math.max(9, x2 - x1);
+        if (x2 < KEY_RAIL_W - 24 || x1 > width + 24) continue;
 
-      const isSelected = selectedIds.has(note.id);
-      const isHovered = hoverInfo?.note.id === note.id;
-      const origY = midiToY(note.originalMidi);
-      const snapped = snapMidiToScale(displayMidi, scale);
-      const centsOffScale = Math.abs((displayMidi - snapped) * 100);
-      const isOffPitch = centsOffScale > 22 && scale.type !== 'chromatic';
-      const shiftSt = note.targetMidi - note.originalMidi;
+        const displayMidi = bypass ? note.originalMidi : note.targetMidi;
+        const yc = midiToY(displayMidi);
+        const isSelected = selectedIds.has(note.id);
+        const maxHalfH = Math.max(10, rowHeight * 0.74);
+        const color = midiToVoviousColor(displayMidi);
 
-      // Original pitch reference trace when shifted
-      if (!bypass && Math.abs(shiftSt) > 0.06) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(20, 184, 166, 0.58)';
-        ctx.setLineDash([3, 3]);
-        ctx.lineWidth = 1.25;
-        ctx.beginPath();
-        ctx.moveTo(x1, origY);
-        ctx.lineTo(x2, origY);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Organic amplitude blob shape
-      const env = note.rmsEnvelope.length > 1 ? note.rmsEnvelope : [0.45, 0.85, 0.72, 0.3];
-      const gainScale = Math.max(0.65, Math.min(1.25, 1 + note.gainDb * 0.035));
-      ctx.beginPath();
-      for (let i = 0; i < env.length; i++) {
-        const px = x1 + (i / Math.max(1, env.length - 1)) * w;
-        const ampH = Math.max(4, env[i] * maxHalfH * gainScale);
-        if (i === 0) ctx.moveTo(px, yc - ampH);
-        else ctx.lineTo(px, yc - ampH);
-      }
-      for (let i = env.length - 1; i >= 0; i--) {
-        const px = x1 + (i / Math.max(1, env.length - 1)) * w;
-        const ampH = Math.max(4, env[i] * maxHalfH * gainScale);
-        ctx.lineTo(px, yc + ampH);
-      }
-      ctx.closePath();
-
-      // Flame-amber gradient fill for LửaTuning identity
-      const grad = ctx.createLinearGradient(0, yc - maxHalfH, 0, yc + maxHalfH);
-      if (isSelected) {
-        if (bypass) {
-          grad.addColorStop(0, 'rgba(203, 213, 225, 0.45)');
-          grad.addColorStop(1, 'rgba(148, 163, 184, 0.32)');
-        } else {
-          grad.addColorStop(0, 'rgba(251, 146, 60, 0.56)');
-          grad.addColorStop(1, 'rgba(234, 88, 12, 0.42)');
+        // Soft original pitch ghost line if modified
+        if (!bypass && Math.abs(note.targetMidi - note.originalMidi) > 0.08) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+          ctx.setLineDash([3, 3]);
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(x1, midiToY(note.originalMidi));
+          ctx.lineTo(x2, midiToY(note.originalMidi));
+          ctx.stroke();
+          ctx.restore();
         }
-        ctx.strokeStyle = bypass ? '#E2E8F0' : '#FDBA74';
-        ctx.lineWidth = 1.8;
-      } else if (isOffPitch) {
-        grad.addColorStop(0, 'rgba(244, 63, 94, 0.34)');
-        grad.addColorStop(1, 'rgba(225, 29, 72, 0.20)');
-        ctx.strokeStyle = 'rgba(251, 113, 133, 0.72)';
-        ctx.lineWidth = 1.15;
-      } else {
-        grad.addColorStop(0, bypass ? 'rgba(148, 163, 184, 0.26)' : 'rgba(249, 115, 22, 0.32)');
-        grad.addColorStop(1, bypass ? 'rgba(100, 116, 139, 0.18)' : 'rgba(217, 119, 6, 0.18)');
-        ctx.strokeStyle = bypass ? 'rgba(148, 163, 184, 0.44)' : 'rgba(251, 146, 60, 0.56)';
-        ctx.lineWidth = 1.1;
-      }
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.stroke();
 
-      // Continuous F0 pitch trace curve
-      const curvePts = note.pitchCurve.filter((p) => p.voiced);
-      if (curvePts.length >= 2) {
-        const keepFactor = bypass ? 1 : note.vibratoScale * (1 - note.driftFlatten * 0.72);
+        // Organic smooth waveform envelope blob
+        const env = note.rmsEnvelope.length > 2 ? note.rmsEnvelope : [0.4, 0.85, 0.9, 0.75, 0.35];
+        const gainScale = clamp(1 + note.gainDb * 0.032, 0.62, 1.25);
+
         ctx.beginPath();
-        curvePts.forEach((pt, idx) => {
-          const px = timeToX(pt.time);
-          const deviation = pt.midi - note.originalMidi;
-          const mVal = bypass ? pt.midi : note.targetMidi + deviation * keepFactor;
-          const py = midiToY(mVal);
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        });
-        ctx.strokeStyle = isSelected ? '#FFF7ED' : bypass ? '#E2E8F0' : '#FDE68A';
-        ctx.lineWidth = isSelected ? 2 : 1.5;
-        ctx.stroke();
-      }
-
-      // Note name + cents tag when wide enough
-      if (w >= 42) {
-        const label = midiToNoteName(displayMidi);
-        const cents = Math.round((displayMidi - Math.round(displayMidi)) * 100);
-        const text = cents !== 0 ? `${label} ${cents > 0 ? '+' : ''}${cents}` : label;
-        ctx.font = '500 10px "JetBrains Mono", monospace';
-        ctx.fillStyle = isSelected ? '#FFFFFF' : 'rgba(241, 245, 249, 0.8)';
-        ctx.fillText(text, x1 + 6, yc - maxHalfH - 6);
-      }
-
-      // Formant shift indicator bar when modified
-      if (Math.abs(note.formantShift) > 0.2 && !(isSelected || isHovered)) {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.78)';
-        ctx.fillRect(xc - Math.min(12, w * 0.28), yc - maxHalfH - 2, Math.min(24, w * 0.56), 2);
-      }
-
-      // Vovious Direct On-Note Smart Handles (shown cleanly on selected or hovered blob!)
-      if ((isSelected || isHovered) && w >= 28 && activeTool !== 'split') {
-        // 1. Top Formant micro-bar (sky cyan)
-        ctx.fillStyle = hoverInfo?.note.id === note.id && hoverInfo.handle === 'formant' ? '#7DD3FC' : '#38BDF8';
-        ctx.beginPath();
-        ctx.roundRect(xc - 11, yc - maxHalfH - 3, 22, 4, 2);
-        ctx.fill();
-
-        // 2. Bottom Gain micro-bar (warm gold)
-        ctx.fillStyle = hoverInfo?.note.id === note.id && hoverInfo.handle === 'gain' ? '#FEF08A' : '#FBBF24';
-        ctx.beginPath();
-        ctx.roundRect(xc - 11, yc + maxHalfH - 1, 22, 4, 2);
-        ctx.fill();
-
-        // 3. Left Transition glide diamond
-        ctx.fillStyle = hoverInfo?.note.id === note.id && hoverInfo.handle === 'transition' ? '#5EEAD4' : '#14B8A6';
-        ctx.beginPath();
-        ctx.moveTo(x1, yc - 4.5);
-        ctx.lineTo(x1 + 4.5, yc);
-        ctx.lineTo(x1, yc + 4.5);
-        ctx.lineTo(x1 - 4.5, yc);
+        for (let i = 0; i < env.length; i++) {
+          const px = x1 + (i / Math.max(1, env.length - 1)) * w;
+          // Smooth organic pinch on edges like Vovious screenshot
+          const edgeShape = i === 0 || i === env.length - 1 ? 0.65 : 1;
+          const ampH = Math.max(7, (0.38 + env[i] * 0.62) * maxHalfH * gainScale * edgeShape);
+          if (i === 0) ctx.moveTo(px, yc - ampH);
+          else ctx.lineTo(px, yc - ampH);
+        }
+        for (let i = env.length - 1; i >= 0; i--) {
+          const px = x1 + (i / Math.max(1, env.length - 1)) * w;
+          const edgeShape = i === 0 || i === env.length - 1 ? 0.65 : 1;
+          const ampH = Math.max(7, (0.38 + env[i] * 0.62) * maxHalfH * gainScale * edgeShape);
+          ctx.lineTo(px, yc + ampH);
+        }
         ctx.closePath();
+
+        const grad = ctx.createLinearGradient(0, yc - maxHalfH, 0, yc + maxHalfH);
+        if (bypass) {
+          grad.addColorStop(0, 'rgba(148, 163, 184, 0.45)');
+          grad.addColorStop(1, 'rgba(100, 116, 139, 0.36)');
+        } else {
+          grad.addColorStop(0, color.top);
+          grad.addColorStop(1, color.bottom);
+        }
+        ctx.fillStyle = grad;
         ctx.fill();
 
-        // 4. Right-top Vibrato node
-        ctx.fillStyle = hoverInfo?.note.id === note.id && hoverInfo.handle === 'vibrato' ? '#FDBA74' : '#FB923C';
+        if (isSelected) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.9;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = bypass ? 'rgba(203, 213, 225, 0.45)' : 'rgba(255, 255, 255, 0.16)';
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+        }
+
+        // Subtle horizontal pitch center line inside the blob (exact Vovious detail!)
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(x2 - 8, yc - maxHalfH + 5, 3.6, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(x1 + 3, yc);
+        ctx.lineTo(x2 - 3, yc);
+        ctx.stroke();
 
-        // 5. Right Timing stretch edge bar
-        ctx.fillStyle = hoverInfo?.note.id === note.id && hoverInfo.handle === 'right' ? '#FFFFFF' : '#FDE68A';
-        ctx.fillRect(x2 - 2.5, yc - 7, 3, 14);
+        // Optional note name + cents label
+        if (showNoteLabels && w >= 38) {
+          const label = midiToNoteName(displayMidi);
+          const cents = Math.round((displayMidi - Math.round(displayMidi)) * 100);
+          ctx.font = '500 10px "JetBrains Mono", monospace';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+          ctx.fillText(
+            cents !== 0 ? `${label} ${cents > 0 ? '+' : ''}${cents}` : label,
+            x1 + 6,
+            yc - maxHalfH - 4
+          );
+        }
+
+        // Formant shift subtle indicator strip when shifted
+        if (Math.abs(note.formantShift) > 0.2) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
+          ctx.fillRect(x1 + 4, yc - maxHalfH + 1, Math.max(8, w - 8), 2.5);
+        }
       }
     }
 
-    // Split line guide
-    if (activeTool === 'split' && splitCursor) {
+    // 7. Vovious Signature Liquid-Smooth Continuous White Pitch Curve across all notes & leaps!
+    if (showCurve) {
+      const voicedNotes = sorted.filter((n) => !n.isUnvoiced);
+      if (voicedNotes.length > 0) {
+        const allPts: { x: number; y: number }[] = [];
+
+        for (const note of voicedNotes) {
+          const keepFactor = bypass ? 1 : note.vibratoScale * (1 - note.driftFlatten * 0.72);
+          const pts = note.pitchCurve.filter((p) => p.voiced);
+          if (pts.length === 0) {
+            const m = bypass ? note.originalMidi : note.targetMidi;
+            allPts.push({ x: timeToX(note.startTime), y: midiToY(m) });
+            allPts.push({ x: timeToX(note.endTime), y: midiToY(m) });
+            continue;
+          }
+          // Sample cleanly every frame (with gentle step cap for ultra crisp curves)
+          for (const pt of pts) {
+            const mVal = bypass ? pt.midi : note.targetMidi + (pt.midi - note.originalMidi) * keepFactor;
+            allPts.push({ x: timeToX(pt.time), y: midiToY(mVal) });
+          }
+        }
+
+        if (allPts.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+          ctx.lineWidth = 2.15;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(allPts[0].x, allPts[0].y);
+          for (let i = 1; i < allPts.length - 1; i++) {
+            const xc = (allPts[i].x + allPts[i + 1].x) / 2;
+            const yc = (allPts[i].y + allPts[i + 1].y) / 2;
+            ctx.quadraticCurveTo(allPts[i].x, allPts[i].y, xc, yc);
+          }
+          const last = allPts[allPts.length - 1];
+          ctx.lineTo(last.x, last.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      } else if (continuousCurve.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let active = false;
+        for (const p of continuousCurve) {
+          if (!p.voiced) {
+            active = false;
+            continue;
+          }
+          const x = timeToX(p.time);
+          const y = midiToY(p.midi);
+          if (!active) {
+            ctx.moveTo(x, y);
+            active = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 8. Split cursor guide
+    if (activeTool === 'split' && splitCursorX !== null) {
       ctx.save();
-      ctx.strokeStyle = '#38BDF8';
-      ctx.setLineDash([3, 2]);
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(splitCursor.x, RULER_H);
-      ctx.lineTo(splitCursor.x, height);
+      ctx.moveTo(splitCursorX, gridTop);
+      ctx.lineTo(splitCursorX, height);
       ctx.stroke();
       ctx.restore();
     }
 
-    // Marquee selection box
+    // 9. Marquee box
     if (dragRef.current?.kind === 'marquee') {
       const m = dragRef.current;
-      const rx = Math.min(m.startX, m.curX);
-      const ry = Math.min(m.startY, m.curY);
-      const rw = Math.abs(m.curX - m.startX);
-      const rh = Math.abs(m.curY - m.startY);
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.12)';
-      ctx.strokeStyle = 'rgba(249, 115, 22, 0.78)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
       ctx.lineWidth = 1;
-      ctx.fillRect(rx, ry, rw, rh);
-      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.fillRect(
+        Math.min(m.startX, m.curX),
+        Math.min(m.startY, m.curY),
+        Math.abs(m.curX - m.startX),
+        Math.abs(m.curY - m.startY)
+      );
+      ctx.strokeRect(
+        Math.min(m.startX, m.curX),
+        Math.min(m.startY, m.curY),
+        Math.abs(m.curX - m.startX),
+        Math.abs(m.curY - m.startY)
+      );
     }
 
     ctx.restore();
 
-    // 3. Dedicated Sibilance / Breath Lane below ruler (Vovious signature!)
-    ctx.fillStyle = '#11141B';
-    ctx.fillRect(KEY_RAIL_W, RULER_H, width - KEY_RAIL_W, SIBILANCE_LANE_H);
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(KEY_RAIL_W, RULER_H, width - KEY_RAIL_W, SIBILANCE_LANE_H);
-    ctx.clip();
-
-    for (const note of sorted) {
-      if (!note.isUnvoiced) continue;
-      const x1 = timeToX(note.startTime);
-      const x2 = timeToX(note.endTime);
-      const w = Math.max(8, x2 - x1);
-      if (x2 < KEY_RAIL_W || x1 > width) continue;
-      const isSelected = selectedIds.has(note.id);
-      const yTop = RULER_H + 5;
-      const h = SIBILANCE_LANE_H - 10;
-
-      ctx.save();
-      ctx.fillStyle = isSelected ? 'rgba(148, 163, 184, 0.34)' : 'rgba(148, 163, 184, 0.14)';
-      ctx.beginPath();
-      ctx.roundRect(x1, yTop, w, h, 4);
-      ctx.fill();
-      ctx.clip();
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.16)';
-      for (let hx = x1 - h; hx < x2 + h; hx += 6) {
-        ctx.beginPath();
-        ctx.moveTo(hx, yTop + h);
-        ctx.lineTo(hx + h, yTop);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      ctx.strokeStyle = isSelected ? '#E2E8F0' : 'rgba(148, 163, 184, 0.34)';
-      ctx.lineWidth = isSelected ? 1.4 : 1;
-      ctx.beginPath();
-      ctx.roundRect(x1, yTop, w, h, 4);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
-    ctx.beginPath();
-    ctx.moveTo(0, GRID_TOP + 0.5);
-    ctx.lineTo(width, GRID_TOP + 0.5);
-    ctx.stroke();
-
-    // 4. Top Timeline Ruler with Overview Waveform Peaks
-    ctx.fillStyle = '#14171D';
+    // 10. Top Timeline Ruler + Draggable Cycle/Loop Bar
+    ctx.fillStyle = bgRuler;
     ctx.fillRect(KEY_RAIL_W, 0, width - KEY_RAIL_W, RULER_H);
 
-    if (waveformPeaks.length > 0 && duration > 0) {
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.22)';
-      for (let i = 0; i < waveformPeaks.length; i++) {
-        const t = (i / waveformPeaks.length) * duration;
+    ctx.font = '500 11px "JetBrains Mono", monospace';
+    if (timeDisplayMode === 'beats') {
+      const totalBeats = Math.ceil(duration / secPerBeat) + 4;
+      for (let b = 0; b <= totalBeats; b++) {
+        const t = b * secPerBeat;
         const x = timeToX(t);
-        if (x < KEY_RAIL_W || x > width) continue;
-        const ph = waveformPeaks[i] * 14;
-        ctx.fillRect(x, RULER_H - 9 - ph / 2, 1.5, Math.max(1, ph));
+        if (x < KEY_RAIL_W - 10 || x > width + 30) continue;
+        const bar = Math.floor(b / beatsPerBar) + 1;
+        const beat = (b % beatsPerBar) + 1;
+        const isBar = beat === 1;
+        ctx.fillStyle = isBar ? '#F1F5F9' : '#94A3B8';
+        ctx.fillText(`${bar}.${beat}`, x + 4, 15);
+      }
+    } else {
+      for (let t = 0; t <= duration + 1; t += 0.5) {
+        const x = timeToX(t);
+        if (x < KEY_RAIL_W - 10 || x > width + 30) continue;
+        const isSec = Math.abs(t - Math.round(t)) < 0.01;
+        ctx.fillStyle = isSec ? '#F1F5F9' : '#94A3B8';
+        ctx.fillText(`${t.toFixed(1)}s`, x + 4, 15);
       }
     }
 
-    ctx.font = '500 10px "JetBrains Mono", monospace';
-    for (let b = 0; b <= totalBeats; b++) {
-      const t = b * secPerBeat;
-      const x = timeToX(t);
-      if (x < KEY_RAIL_W - 10 || x > width + 20) continue;
-      const isBar = b % 4 === 0;
-      ctx.strokeStyle = isBar ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.09)';
-      ctx.beginPath();
-      ctx.moveTo(Math.round(x) + 0.5, isBar ? 0 : RULER_H - 10);
-      ctx.lineTo(Math.round(x) + 0.5, RULER_H);
-      ctx.stroke();
-      if (isBar) {
-        ctx.fillStyle = '#CBD5E1';
-        ctx.fillText(`${Math.floor(b / 4) + 1}`, x + 4, 13);
-      }
+    // Cycle/Loop bar directly under ruler text (exact Vovious look!)
+    const cy1 = Math.max(KEY_RAIL_W, timeToX(cycleRange.start));
+    const cy2 = Math.min(width, timeToX(cycleRange.end));
+    if (cy2 > cy1 + 4) {
+      ctx.fillStyle = cycleRange.enabled ? 'rgba(212, 212, 216, 0.58)' : 'rgba(148, 163, 184, 0.25)';
+      ctx.fillRect(cy1, RULER_H - CYCLE_BAR_H - 2, cy2 - cy1, CYCLE_BAR_H - 2);
+      ctx.strokeStyle = cycleRange.enabled ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.2)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(cy1, RULER_H - CYCLE_BAR_H - 2, cy2 - cy1, CYCLE_BAR_H - 2);
     }
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
     ctx.beginPath();
     ctx.moveTo(0, RULER_H + 0.5);
     ctx.lineTo(width, RULER_H + 0.5);
     ctx.stroke();
 
-    // 5. Left Piano Rail + Sibilance Lane Label
-    ctx.fillStyle = '#11141A';
-    ctx.fillRect(0, GRID_TOP, KEY_RAIL_W, height - GRID_TOP);
-
-    ctx.fillStyle = '#14171D';
-    ctx.fillRect(0, RULER_H, KEY_RAIL_W, SIBILANCE_LANE_H);
-    ctx.font = '500 10px "Manrope", sans-serif';
-    ctx.fillStyle = '#98A2B3';
-    ctx.fillText('Âm gió', 11, RULER_H + 21);
+    // 11. Left Minimalist Pitch Axis (exact Vovious clean labels!)
+    ctx.fillStyle = bgRail;
+    ctx.fillRect(0, gridTop, KEY_RAIL_W, height - gridTop);
 
     for (let m = MIN_MIDI; m <= MAX_MIDI; m++) {
       const yTop = midiToY(m + 0.5);
-      if (yTop > height || yTop + rowHeight < GRID_TOP) continue;
-
-      const black = isBlackKey(m);
-      const isC = m % 12 === 0;
+      if (yTop > height || yTop + rowHeight < gridTop) continue;
       const inScale = isPitchClassInScale(m, scale);
       const isRoot = ((m - scale.root) % 12 + 12) % 12 === 0;
 
-      if (black) {
-        ctx.fillStyle = '#171B23';
-        ctx.fillRect(0, yTop, KEY_RAIL_W * 0.68, rowHeight);
-        ctx.fillStyle = '#222833';
-        ctx.fillRect(KEY_RAIL_W * 0.68, yTop, KEY_RAIL_W * 0.32, rowHeight);
-      } else {
-        ctx.fillStyle = '#222833';
+      if (showScaleColors && !inScale && scale.type !== 'chromatic') {
+        ctx.fillStyle = bgDarkRow;
         ctx.fillRect(0, yTop, KEY_RAIL_W, rowHeight);
       }
 
-      if (inScale) {
-        ctx.fillStyle = isRoot ? '#F97316' : 'rgba(249, 115, 22, 0.36)';
-        ctx.fillRect(KEY_RAIL_W - 4, yTop + 3, 3, Math.max(2, rowHeight - 6));
-      }
+      ctx.font = isRoot ? '600 11px "Manrope", sans-serif' : '500 11px "Manrope", sans-serif';
+      ctx.fillStyle = showScaleColors && isRoot ? '#FB923C' : 'rgba(226, 232, 240, 0.85)';
+      ctx.fillText(midiToNoteName(m), 9, yTop + rowHeight / 2 + 4);
 
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.34)';
       ctx.beginPath();
       ctx.moveTo(0, Math.round(yTop + rowHeight) + 0.5);
       ctx.lineTo(KEY_RAIL_W, Math.round(yTop + rowHeight) + 0.5);
       ctx.stroke();
-
-      if (isC || isRoot || rowHeight >= 18) {
-        ctx.font = isC || isRoot ? '600 10px "JetBrains Mono", monospace' : '400 9px "JetBrains Mono", monospace';
-        ctx.fillStyle = isRoot ? '#FB923C' : isC ? '#E2E8F0' : 'rgba(148,163,184,0.62)';
-        ctx.fillText(midiToNoteName(m), 8, yTop + rowHeight / 2 + 3.5);
-      }
     }
 
     // Corner cap
-    ctx.fillStyle = '#14171D';
+    ctx.fillStyle = bgRuler;
     ctx.fillRect(0, 0, KEY_RAIL_W, RULER_H);
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
     ctx.beginPath();
     ctx.moveTo(KEY_RAIL_W + 0.5, 0);
     ctx.lineTo(KEY_RAIL_W + 0.5, height);
     ctx.stroke();
 
-    // 6. Playhead
+    // 12. Playhead
     const phX = timeToX(currentTime);
     if (phX >= KEY_RAIL_W && phX <= width) {
-      ctx.strokeStyle = '#F97316';
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(phX, 0);
       ctx.lineTo(phX, height);
       ctx.stroke();
-
-      ctx.fillStyle = '#F97316';
-      ctx.beginPath();
-      ctx.moveTo(phX - 6, 0);
-      ctx.lineTo(phX + 6, 0);
-      ctx.lineTo(phX + 6, 8);
-      ctx.lineTo(phX, 14);
-      ctx.lineTo(phX - 6, 8);
-      ctx.closePath();
-      ctx.fill();
     }
   }, [
     size,
-    notes,
-    selectedIds,
-    hoverInfo,
+    bgCanvas,
+    bgRail,
+    bgRuler,
+    bgDarkRow,
+    gridTop,
+    rowHeight,
     scale,
+    showScaleColors,
+    waveformPeaks,
     duration,
     bpm,
-    currentTime,
-    rowHeight,
-    waveformPeaks,
+    timeDisplayMode,
+    beatsPerBar,
+    notes,
+    continuousCurve,
     aiPreviewNotes,
+    showBlobs,
+    showCurve,
+    showNoteLabels,
+    selectedIds,
     bypass,
     activeTool,
-    splitCursor,
-    getNoteGeometry,
+    splitCursorX,
+    cycleRange,
+    currentTime,
+    gridStepSec,
     midiToY,
     timeToX,
   ]);
 
-  useEffect(() => {
-    draw();
-  }, [draw]);
+  // Bottom Full-Width Minimap / Overview Navigator Render (exact Vovious!)
+  const drawMinimap = useCallback(() => {
+    const canvas = minimapRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(size.width * dpr));
+    canvas.height = Math.max(1, Math.floor(MINIMAP_H * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-  const hitTestNote = (x: number, y: number): { note: VocalNote; handle: HandleKind } | null => {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = size.width;
+    const h = MINIMAP_H;
+
+    // Background
+    ctx.fillStyle = shiftHexLight([34, 34, 37], uiBrightness);
+    ctx.fillRect(0, 0, w, h);
+
+    if (duration <= 0) return;
+
+    // Neutral gray waveform across whole track
+    if (waveformPeaks.length > 1) {
+      const midY = h / 2;
+      const amp = h * 0.38;
+      ctx.fillStyle = 'rgba(161, 161, 170, 0.45)';
+      ctx.beginPath();
+      for (let i = 0; i < waveformPeaks.length; i++) {
+        const x = (i / (waveformPeaks.length - 1)) * w;
+        const y = midY - waveformPeaks[i] * amp;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      for (let i = waveformPeaks.length - 1; i >= 0; i--) {
+        const x = (i / (waveformPeaks.length - 1)) * w;
+        const y = midY + waveformPeaks[i] * amp;
+        ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Mini pitch-colored note bars overlaid
+    for (const n of notes) {
+      if (n.isUnvoiced) continue;
+      const x1 = (n.startTime / duration) * w;
+      const x2 = (n.endTime / duration) * w;
+      const displayMidi = bypass ? n.originalMidi : n.targetMidi;
+      const normY = 1 - clamp((displayMidi - MIN_MIDI) / (MAX_MIDI - MIN_MIDI), 0, 1);
+      const y = 8 + normY * (h - 16);
+      ctx.fillStyle = midiToVoviousColor(displayMidi).solid;
+      ctx.beginPath();
+      ctx.roundRect(x1, y - 2, Math.max(3, x2 - x1), 4, 1.5);
+      ctx.fill();
+    }
+
+    // Crisp rounded-rectangle white viewport box
+    const visStart = clamp(scrollX / pxPerSec, 0, duration);
+    const visEnd = clamp((scrollX + viewW) / pxPerSec, 0, duration);
+    const bx1 = (visStart / duration) * w;
+    const bx2 = (visEnd / duration) * w;
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.lineWidth = 1.8;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.beginPath();
+    ctx.roundRect(bx1 + 1, 2, Math.max(14, bx2 - bx1 - 2), h - 4, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Playhead tick on minimap
+    const phX = (currentTime / duration) * w;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(phX, 0);
+    ctx.lineTo(phX, h);
+    ctx.stroke();
+  }, [size.width, uiBrightness, duration, waveformPeaks, notes, bypass, scrollX, pxPerSec, viewW, currentTime]);
+
+  useEffect(() => {
+    drawMain();
+    drawMinimap();
+  }, [drawMain, drawMinimap]);
+
+  // Hit test voiced notes
+  const hitTestNote = (x: number, y: number): { note: VocalNote; edge: 'body' | 'right' } | null => {
+    if (y < gridTop || x < KEY_RAIL_W) return null;
     for (let i = notes.length - 1; i >= 0; i--) {
       const n = notes[i];
-      const { x1, x2, w, xc, yc, maxHalfH } = getNoteGeometry(n);
-
-      if (n.isUnvoiced) {
-        if (x >= x1 - 3 && x <= x2 + 3 && y >= RULER_H + 3 && y <= GRID_TOP - 3) {
-          return { note: n, handle: 'body' };
-        }
-        continue;
-      }
-
-      if (y < GRID_TOP) continue;
-
-      // Direct Vovious smart handles on visible wide notes when selected or hovering
-      if ((selectedIds.has(n.id) || hoverInfo?.note.id === n.id) && w >= 28 && activeTool !== 'split') {
-        if (Math.abs(x - xc) <= 13 && Math.abs(y - (yc - maxHalfH - 1)) <= 6) {
-          return { note: n, handle: 'formant' };
-        }
-        if (Math.abs(x - xc) <= 13 && Math.abs(y - (yc + maxHalfH + 1)) <= 6) {
-          return { note: n, handle: 'gain' };
-        }
-        if (Math.abs(x - x1) <= 7 && Math.abs(y - yc) <= 7) {
-          return { note: n, handle: 'transition' };
-        }
-        if (Math.abs(x - (x2 - 8)) <= 7 && Math.abs(y - (yc - maxHalfH + 5)) <= 7) {
-          return { note: n, handle: 'vibrato' };
-        }
-      }
-
-      if (x < x1 - 3 || x > x2 + 7) continue;
-      if (y >= yc - maxHalfH - 4 && y <= yc + maxHalfH + 4) {
+      if (n.isUnvoiced) continue;
+      const x1 = timeToX(n.startTime);
+      const x2 = timeToX(n.endTime);
+      if (x < x1 - 4 || x > x2 + 7) continue;
+      const yc = midiToY(bypass ? n.originalMidi : n.targetMidi);
+      const halfH = Math.max(12, rowHeight * 0.78);
+      if (y >= yc - halfH && y <= yc + halfH) {
         if (x >= x2 - 7 && x <= x2 + 7 && activeTool === 'select') {
-          return { note: n, handle: 'right' };
+          return { note: n, edge: 'right' };
         }
-        return { note: n, handle: 'body' };
+        return { note: n, edge: 'body' };
       }
     }
     return null;
   };
 
-  const getLocalPos = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = canvasRef.current!.getBoundingClientRect();
+  const getLocal = (e: React.PointerEvent<HTMLCanvasElement>, el: HTMLCanvasElement | null) => {
+    const rect = el!.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const { x, y } = getLocalPos(e);
+  const handleMainDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const { x, y } = getLocal(e, canvasRef.current);
     canvasRef.current?.setPointerCapture(e.pointerId);
 
     if (e.button === 1) {
-      dragRef.current = {
-        kind: 'pan',
-        startX: e.clientX,
-        startY: e.clientY,
-        origScrollX: scrollX,
-        origScrollY: scrollY,
-      };
+      dragRef.current = { kind: 'pan', startX: e.clientX, startY: e.clientY, origScrollX: scrollX, origScrollY: scrollY };
       return;
     }
 
-    if (x < KEY_RAIL_W && y > GRID_TOP) {
-      playAuditionTone(Math.round(yToMidi(y)), 0.36, 0.2);
+    // Left pitch rail click -> audition reference pitch
+    if (x < KEY_RAIL_W && y >= gridTop) {
+      playAuditionTone(Math.round(yToMidi(y)), 0.35, 0.18, refA4);
       return;
     }
 
+    // Top Ruler / Cycle Bar interaction
     if (x >= KEY_RAIL_W && y <= RULER_H) {
+      const cy1 = timeToX(cycleRange.start);
+      const cy2 = timeToX(cycleRange.end);
+      if (y >= RULER_H - CYCLE_BAR_H - 4 && x >= cy1 - 6 && x <= cy2 + 6) {
+        if (Math.abs(x - cy1) <= 7) {
+          dragRef.current = { kind: 'cycle-left' };
+        } else if (Math.abs(x - cy2) <= 7) {
+          dragRef.current = { kind: 'cycle-right' };
+        } else {
+          dragRef.current = {
+            kind: 'cycle-move',
+            startTime: xToTime(x),
+            origStart: cycleRange.start,
+            origEnd: cycleRange.end,
+          };
+        }
+        return;
+      }
       onSeek(xToTime(x));
       dragRef.current = { kind: 'playhead' };
       return;
@@ -753,7 +867,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     if (hit) {
-      const { note, handle } = hit;
+      const { note, edge } = hit;
       let nextSelection = new Set(selectedIds);
       if (e.shiftKey) {
         if (nextSelection.has(note.id)) nextSelection.delete(note.id);
@@ -763,11 +877,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
       onSelectIds(nextSelection);
 
-      if (!note.isUnvoiced) {
-        playAuditionTone(bypass ? note.originalMidi : note.targetMidi, 0.22, 0.14);
+      if (previewSound) {
+        playAuditionTone(bypass ? note.originalMidi : note.targetMidi, 0.22, 0.14, refA4);
       }
 
-      if (handle === 'right' && !note.isUnvoiced) {
+      if (edge === 'right') {
         dragRef.current = {
           kind: 'note-resize',
           noteId: note.id,
@@ -779,22 +893,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
 
       const initial = new Map<string, VocalNote>();
-      for (const n of notes) {
-        if (nextSelection.has(n.id)) initial.set(n.id, { ...n });
-      }
-
-      // Direct Vovious smart handles trigger parameter drags immediately without switching tools!
-      if (handle === 'formant' || handle === 'gain' || handle === 'transition' || handle === 'vibrato') {
-        dragRef.current = {
-          kind: 'note-param',
-          param: handle === 'gain' ? 'sibilance' : handle,
-          noteIds: Array.from(nextSelection),
-          startClientY: e.clientY,
-          initial,
-          changed: false,
-        };
-        return;
-      }
+      for (const n of notes) if (nextSelection.has(n.id)) initial.set(n.id, { ...n });
 
       if (
         activeTool === 'vibrato' ||
@@ -805,7 +904,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         dragRef.current = {
           kind: 'note-param',
           param: activeTool,
-          noteIds: Array.from(nextSelection),
           startClientY: e.clientY,
           initial,
           changed: false,
@@ -815,7 +913,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
       dragRef.current = {
         kind: 'note-move',
-        noteIds: Array.from(nextSelection),
         startClientX: e.clientX,
         startClientY: e.clientY,
         initial,
@@ -829,19 +926,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     dragRef.current = { kind: 'marquee', startX: x, startY: y, curX: x, curY: y };
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const { x, y } = getLocalPos(e);
+  const handleMainMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const { x, y } = getLocal(e, canvasRef.current);
     const drag = dragRef.current;
 
     if (!drag) {
       const hit = hitTestNote(x, y);
-      if (hit) {
-        setHoverInfo({ note: hit.note, handle: hit.handle, x, y });
-        setSplitCursor(activeTool === 'split' ? { noteId: hit.note.id, time: xToTime(x), x } : null);
-      } else {
-        setHoverInfo(null);
-        setSplitCursor(null);
-      }
+      setHoverInfo(hit ? { note: hit.note, x, y } : null);
+      setSplitCursorX(activeTool === 'split' && hit ? x : null);
       return;
     }
 
@@ -849,15 +941,28 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       onSeek(xToTime(x));
       return;
     }
-
-    if (drag.kind === 'pan') {
-      const maxX = Math.max(0, duration * pxPerSec - (size.width - KEY_RAIL_W) + 80);
-      const maxY = Math.max(0, (MAX_MIDI - MIN_MIDI + 1) * rowHeight - (size.height - GRID_TOP));
-      setScrollX(Math.max(0, Math.min(maxX, drag.origScrollX - (e.clientX - drag.startX))));
-      setScrollY(Math.max(0, Math.min(maxY, drag.origScrollY - (e.clientY - drag.startY))));
+    if (drag.kind === 'cycle-left') {
+      const s = snapTime(xToTime(x));
+      onChangeCycleRange({ ...cycleRange, start: Math.min(cycleRange.end - 0.2, s) });
       return;
     }
-
+    if (drag.kind === 'cycle-right') {
+      const en = snapTime(xToTime(x));
+      onChangeCycleRange({ ...cycleRange, end: Math.max(cycleRange.start + 0.2, en) });
+      return;
+    }
+    if (drag.kind === 'cycle-move') {
+      const dt = xToTime(x) - drag.startTime;
+      const len = drag.origEnd - drag.origStart;
+      const nextStart = snapTime(clamp(drag.origStart + dt, 0, duration - len));
+      onChangeCycleRange({ ...cycleRange, start: nextStart, end: Math.min(duration, nextStart + len) });
+      return;
+    }
+    if (drag.kind === 'pan') {
+      setScrollX(clamp(drag.origScrollX - (e.clientX - drag.startX), 0, maxScrollX));
+      setScrollY(clamp(drag.origScrollY - (e.clientY - drag.startY), 0, maxScrollY));
+      return;
+    }
     if (drag.kind === 'marquee') {
       drag.curX = x;
       drag.curY = y;
@@ -867,27 +972,23 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const ry2 = Math.max(drag.startY, drag.curY);
       const inside = new Set<string>();
       for (const n of notesRef.current) {
+        if (n.isUnvoiced) continue;
         const nx1 = timeToX(n.startTime);
         const nx2 = timeToX(n.endTime);
-        const ny = n.isUnvoiced ? RULER_H + SIBILANCE_LANE_H / 2 : midiToY(bypass ? n.originalMidi : n.targetMidi);
+        const ny = midiToY(bypass ? n.originalMidi : n.targetMidi);
         if (nx2 >= rx1 && nx1 <= rx2 && ny >= ry1 && ny <= ry2) inside.add(n.id);
       }
       onSelectIds(inside);
-      draw();
+      drawMain();
       return;
     }
-
     if (drag.kind === 'note-resize') {
       const dt = (e.clientX - drag.startClientX) / pxPerSec;
-      const newEnd = Math.min(duration, Math.max(drag.initialNote.startTime + 0.08, drag.initialNote.endTime + dt));
+      const newEnd = clamp(drag.initialNote.endTime + dt, drag.initialNote.startTime + 0.06, duration);
       drag.changed = true;
-      onUpdateNotes(
-        notesRef.current.map((n) => (n.id === drag.noteId ? { ...n, endTime: newEnd } : n)),
-        false
-      );
+      onUpdateNotes(notesRef.current.map((n) => (n.id === drag.noteId ? { ...n, endTime: newEnd } : n)), false);
       return;
     }
-
     if (drag.kind === 'note-param') {
       const dy = drag.startClientY - e.clientY;
       drag.changed = true;
@@ -896,66 +997,59 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const orig = drag.initial.get(n.id);
           if (!orig) return n;
           if (drag.param === 'vibrato') {
-            return { ...n, vibratoScale: Math.max(0, Math.min(2, orig.vibratoScale + dy * 0.012)) };
+            return { ...n, vibratoScale: clamp(orig.vibratoScale + dy * 0.012, 0, 2) };
           }
           if (drag.param === 'transition') {
-            return { ...n, transitionMs: Math.max(0, Math.min(220, Math.round(orig.transitionMs + dy * 1.1))) };
+            return { ...n, transitionMs: clamp(Math.round(orig.transitionMs + dy * 1.1), 0, 220) };
           }
           if (drag.param === 'formant') {
-            return { ...n, formantShift: Math.max(-12, Math.min(12, Number((orig.formantShift + dy * 0.08).toFixed(1)))) };
+            return { ...n, formantShift: clamp(Number((orig.formantShift + dy * 0.08).toFixed(1)), -12, 12) };
           }
-          if (n.isUnvoiced) {
-            return { ...n, sibilanceGainDb: Math.max(-18, Math.min(6, Number((orig.sibilanceGainDb + dy * 0.14).toFixed(1)))) };
-          }
-          return { ...n, gainDb: Math.max(-12, Math.min(12, Number((orig.gainDb + dy * 0.12).toFixed(1)))) };
+          return { ...n, gainDb: clamp(Number((orig.gainDb + dy * 0.12).toFixed(1)), -12, 12) };
         }),
         false
       );
       return;
     }
-
     if (drag.kind === 'note-move') {
       const dy = drag.startClientY - e.clientY;
       const dx = e.clientX - drag.startClientX;
-      const deltaSemitones = dy / rowHeight;
-      const deltaTime = activeTool === 'select' && !e.shiftKey ? dx / pxPerSec : 0;
-      const effectiveSnap: SnapMode = e.shiftKey ? 'free' : snapMode;
+      const deltaSt = activeTool === 'select' && Math.abs(dy) < 2 && Math.abs(dx) > 4 ? 0 : dy / rowHeight;
+      const deltaT = activeTool === 'select' && !e.shiftKey ? dx / pxPerSec : 0;
 
       drag.changed = true;
       let auditionMidi: number | null = null;
-
       const updated = notesRef.current.map((n) => {
         const orig = drag.initial.get(n.id);
-        if (!orig) return n;
-        if (orig.isUnvoiced) {
-          const shiftT = Math.max(-orig.startTime, Math.min(duration - orig.endTime, deltaTime));
-          return { ...n, startTime: orig.startTime + shiftT, endTime: orig.endTime + shiftT };
+        if (!orig || orig.isUnvoiced) return n;
+        let nextTarget = orig.targetMidi + deltaSt;
+        if (!e.shiftKey) {
+          if (pitchMode === 'scale') {
+            nextTarget = snapMidiToScale(nextTarget, scale);
+          } else if (snapToSemitones) {
+            nextTarget = Math.round(nextTarget);
+          }
         }
-        let newTarget = orig.targetMidi + deltaSemitones;
-        if (effectiveSnap === 'scale') newTarget = snapMidiToScale(newTarget, scale);
-        else if (effectiveSnap === 'chromatic') newTarget = Math.round(newTarget);
-        newTarget = Math.max(MIN_MIDI, Math.min(MAX_MIDI, newTarget));
-
-        const shiftT = activeTool === 'select' ? Math.max(-orig.startTime, Math.min(duration - orig.endTime, deltaTime)) : 0;
-        if (auditionMidi === null) auditionMidi = Math.round(newTarget);
+        nextTarget = clamp(nextTarget, MIN_MIDI, MAX_MIDI);
+        const shiftT = clamp(deltaT, -orig.startTime, duration - orig.endTime);
+        if (auditionMidi === null) auditionMidi = Math.round(nextTarget);
         return {
           ...n,
-          targetMidi: newTarget,
+          targetMidi: nextTarget,
           startTime: orig.startTime + shiftT,
           endTime: orig.endTime + shiftT,
         };
       });
 
-      if (auditionMidi !== null && auditionMidi !== drag.lastAuditionMidi) {
+      if (previewSound && auditionMidi !== null && auditionMidi !== drag.lastAuditionMidi) {
         drag.lastAuditionMidi = auditionMidi;
-        playAuditionTone(auditionMidi, 0.14, 0.12);
+        playAuditionTone(auditionMidi, 0.14, 0.12, refA4);
       }
-
       onUpdateNotes(updated, false);
     }
   };
 
-  const handlePointerUp = () => {
+  const handleMainUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
     if (
@@ -965,244 +1059,237 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     ) {
       onUpdateNotes([...notesRef.current], true);
     }
-    draw();
+    drawMain();
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = canvasRef.current!.getBoundingClientRect();
     const hit = hitTestNote(e.clientX - rect.left, e.clientY - rect.top);
     if (!hit || hit.note.isUnvoiced) return;
-    const snapped = snapMidiToScale(hit.note.originalMidi, scale);
-    onUpdateNotes(
-      notes.map((n) => (n.id === hit.note.id ? { ...n, targetMidi: snapped } : n)),
-      true
-    );
-    playAuditionTone(snapped, 0.24, 0.16);
+    const n = hit.note;
+    let patch: Partial<VocalNote>;
+    if (doubleClickSnap === 'flatten') {
+      patch = { targetMidi: snapMidiToScale(n.originalMidi, scale), driftFlatten: 0.9, vibratoScale: 0.25 };
+    } else if (doubleClickSnap === 'zero_cents') {
+      patch = { targetMidi: Math.round(n.originalMidi) };
+    } else if (doubleClickSnap === 'scale_note') {
+      patch = { targetMidi: snapMidiToScale(n.originalMidi, scale) };
+    } else {
+      // pitch_center
+      patch = { targetMidi: pitchMode === 'scale' ? snapMidiToScale(n.originalMidi, scale) : Math.round(n.originalMidi) };
+    }
+    onUpdateNotes(notes.map((item) => (item.id === n.id ? { ...item, ...patch } : item)), true);
+    if (previewSound && patch.targetMidi !== undefined) {
+      playAuditionTone(patch.targetMidi, 0.22, 0.16, refA4);
+    }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
-      setPxPerSec((prev) => Math.max(60, Math.min(480, prev * (e.deltaY > 0 ? 0.88 : 1.14))));
+      setPxPerSec((p) => clamp(p * (e.deltaY > 0 ? 0.88 : 1.14), 60, 620));
     } else if (e.shiftKey) {
-      const maxX = Math.max(0, duration * pxPerSec - (size.width - KEY_RAIL_W) + 80);
-      setScrollX((prev) => Math.max(0, Math.min(maxX, prev + e.deltaY)));
+      setScrollX((x) => clamp(x + e.deltaY, 0, maxScrollX));
     } else {
-      const maxY = Math.max(0, (MAX_MIDI - MIN_MIDI + 1) * rowHeight - (size.height - GRID_TOP));
-      const maxX = Math.max(0, duration * pxPerSec - (size.width - KEY_RAIL_W) + 80);
-      setScrollY((prev) => Math.max(0, Math.min(maxY, prev + e.deltaY * 0.65)));
-      if (Math.abs(e.deltaX) > 0) setScrollX((prev) => Math.max(0, Math.min(maxX, prev + e.deltaX)));
+      setScrollY((y) => clamp(y + e.deltaY * 0.65, 0, maxScrollY));
+      if (Math.abs(e.deltaX) > 0) setScrollX((x) => clamp(x + e.deltaX, 0, maxScrollX));
     }
   };
 
-  // Focus note for bottom cent-deviation meter
-  const focusNote =
-    hoverInfo?.note ??
-    notes.find((n) => selectedIds.has(n.id) && !n.isUnvoiced) ??
-    null;
+  // Minimap pointer interaction (pan or resize viewport)
+  const handleMinimapDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const { x } = getLocal(e, minimapRef.current);
+    minimapRef.current?.setPointerCapture(e.pointerId);
+    const w = size.width;
+    const visStart = clamp(scrollX / pxPerSec, 0, duration);
+    const visEnd = clamp((scrollX + viewW) / pxPerSec, 0, duration);
+    const bx1 = (visStart / duration) * w;
+    const bx2 = (visEnd / duration) * w;
+
+    if (Math.abs(x - bx1) <= 8) {
+      minimapDragRef.current = { kind: 'left', origEndTime: visEnd };
+    } else if (Math.abs(x - bx2) <= 8) {
+      minimapDragRef.current = { kind: 'right', origStartTime: visStart };
+    } else if (x >= bx1 && x <= bx2) {
+      minimapDragRef.current = { kind: 'pan', startX: x, origScrollX: scrollX };
+    } else {
+      const targetTime = clamp((x / w) * duration, 0, duration);
+      const visDur = viewW / pxPerSec;
+      setScrollX(clamp((targetTime - visDur / 2) * pxPerSec, 0, maxScrollX));
+      minimapDragRef.current = { kind: 'pan', startX: x, origScrollX: clamp((targetTime - visDur / 2) * pxPerSec, 0, maxScrollX) };
+    }
+  };
+
+  const handleMinimapMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const d = minimapDragRef.current;
+    if (!d) return;
+    const { x } = getLocal(e, minimapRef.current);
+    const w = Math.max(1, size.width);
+
+    if (d.kind === 'pan') {
+      const dt = ((x - d.startX) / w) * duration;
+      setScrollX(clamp(d.origScrollX + dt * pxPerSec, 0, maxScrollX));
+    } else if (d.kind === 'left') {
+      const t = clamp((x / w) * duration, 0, d.origEndTime - 0.5);
+      const newPx = clamp(viewW / (d.origEndTime - t), 60, 620);
+      setPxPerSec(newPx);
+      setScrollX(clamp(t * newPx, 0, Math.max(0, duration * newPx - viewW + 40)));
+    } else if (d.kind === 'right') {
+      const t = clamp((x / w) * duration, d.origStartTime + 0.5, duration);
+      const newPx = clamp(viewW / (t - d.origStartTime), 60, 620);
+      setPxPerSec(newPx);
+      setScrollX(clamp(d.origStartTime * newPx, 0, Math.max(0, duration * newPx - viewW + 40)));
+    }
+  };
+
+  const handleMinimapUp = () => {
+    minimapDragRef.current = null;
+  };
+
+  const focusNote = hoverInfo?.note ?? notes.find((n) => selectedIds.has(n.id) && !n.isUnvoiced) ?? null;
   const focusCents =
     focusNote && !focusNote.isUnvoiced
       ? Math.round((focusNote.targetMidi - Math.round(focusNote.targetMidi)) * 100)
       : 0;
-  const meterPercent = Math.max(0, Math.min(100, 50 + focusCents));
-
-  const cursorClass =
-    activeTool === 'split'
-      ? 'cursor-crosshair'
-      : hoverInfo?.handle === 'right'
-        ? 'cursor-ew-resize'
-        : hoverInfo?.handle === 'formant' ||
-            hoverInfo?.handle === 'gain' ||
-            hoverInfo?.handle === 'vibrato' ||
-            hoverInfo?.handle === 'transition' ||
-            activeTool === 'pitch' ||
-            activeTool === 'vibrato' ||
-            activeTool === 'formant' ||
-            activeTool === 'sibilance'
-          ? 'cursor-ns-resize'
-          : 'cursor-default';
-
-  const handleLabelMap: Record<HandleKind, string> = {
-    body: '',
-    right: 'Kéo độ dài nốt',
-    formant: 'Kéo Formant',
-    gain: 'Kéo Âm lượng',
-    transition: 'Kéo độ luyến',
-    vibrato: 'Kéo độ rung',
-  };
 
   return (
-    <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 bg-[#0D0F13] overflow-hidden select-none">
-      <canvas
-        ref={canvasRef}
-        style={{ width: size.width, height: size.height }}
-        className={`block ${cursorClass}`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={() => {
-          setHoverInfo(null);
-          setSplitCursor(null);
-        }}
-        onDoubleClick={handleDoubleClick}
-        onWheel={handleWheel}
-      />
-
-      {/* Minimal contextual tooltip */}
-      {hoverInfo && !dragRef.current && (
-        <div
-          className="pointer-events-none absolute z-20 px-2.5 py-1.5 rounded-md bg-[#11141A]/95 border border-white/15 shadow-lg text-[11px] font-mono-num text-[#E6E9EF] whitespace-nowrap"
-          style={{
-            left: Math.min(size.width - 210, Math.max(KEY_RAIL_W + 8, hoverInfo.x + 14)),
-            top: Math.max(RULER_H + 8, hoverInfo.y - 46),
+    <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#222225] select-none">
+      {/* Main Interactive Pitch Grid */}
+      <div ref={containerRef} className="relative flex-1 min-h-0 overflow-hidden">
+        <canvas
+          ref={canvasRef}
+          style={{ width: size.width, height: size.height }}
+          className={`block ${
+            activeTool === 'split'
+              ? 'cursor-crosshair'
+              : activeTool === 'pitch' || activeTool === 'vibrato' || activeTool === 'formant' || activeTool === 'sibilance'
+                ? 'cursor-ns-resize'
+                : 'cursor-default'
+          }`}
+          onPointerDown={handleMainDown}
+          onPointerMove={handleMainMove}
+          onPointerUp={handleMainUp}
+          onPointerLeave={() => {
+            setHoverInfo(null);
+            setSplitCursorX(null);
           }}
-        >
-          {hoverInfo.note.isUnvoiced ? (
-            <span>Âm gió · {hoverInfo.note.sibilanceGainDb > 0 ? `+${hoverInfo.note.sibilanceGainDb}` : hoverInfo.note.sibilanceGainDb} dB</span>
-          ) : (
-            <div className="flex items-center gap-2">
-              <span className="text-orange-400 font-semibold">
-                {midiToNoteName(hoverInfo.note.targetMidi)}
-              </span>
-              <span className="text-white/25">·</span>
-              <span>{focusCents > 0 ? `+${focusCents}` : focusCents}c</span>
-              <span className="text-white/25">·</span>
-              <span className="text-[#98A2B3]">{Math.round(midiToFreq(hoverInfo.note.targetMidi))} Hz</span>
-              {handleLabelMap[hoverInfo.handle] && (
-                <>
-                  <span className="text-white/25">·</span>
-                  <span className="text-sky-300 font-sans">{handleLabelMap[hoverInfo.handle]}</span>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+          onDoubleClick={handleDoubleClick}
+          onWheel={handleWheel}
+        />
 
-      {/* Vovious Live Cent-Deviation Meter (bottom-left) */}
-      <div className="absolute left-[76px] bottom-3 z-20 hidden md:flex items-center gap-3 px-3 py-1.5 rounded-lg bg-[#13161D]/92 border border-white/[0.08] backdrop-blur-md">
-        <span className="text-[11px] font-mono-num font-semibold text-orange-400 min-w-[28px]">
-          {focusNote && !focusNote.isUnvoiced ? midiToNoteName(focusNote.targetMidi) : '—'}
-        </span>
-        <div className="relative w-28 h-2 rounded-full bg-[#222732] overflow-hidden">
-          <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/30" />
-          <div
-            className="absolute top-0 bottom-0 w-2 rounded-full bg-orange-500 transition-transform duration-75"
-            style={{ left: `calc(${meterPercent}% - 4px)` }}
+        {/* Top-Right Auto-Center Icon (matches Vovious screenshot!) */}
+        <button
+          type="button"
+          onClick={centerViewVertically}
+          title="Căn giữa cao độ vocal"
+          className="absolute right-3 top-[46px] z-20 w-7 h-7 flex items-center justify-center rounded bg-[#27272A]/85 hover:bg-[#3F3F46] border border-white/15 text-[#E4E4E7] cursor-pointer"
+        >
+          <span className="w-3.5 h-3.5 flex flex-col items-center justify-center gap-[2px]">
+            <span className="w-3 h-[1.5px] bg-current" />
+            <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-current" />
+            <span className="w-3 h-[1.5px] bg-current" />
+          </span>
+        </button>
+
+        {/* Inline Right Vertical Zoom Slider (exact Vovious look!) */}
+        <div className="hidden md:flex flex-col items-center gap-2 absolute right-2.5 bottom-12 z-20">
+          <div className="h-24 w-5 flex items-center justify-center rounded-full bg-black/30 border border-white/10">
+            <input
+              type="range"
+              aria-label="Zoom dọc"
+              min={16}
+              max={54}
+              value={rowHeight}
+              onChange={(e) => setRowHeight(Number(e.target.value))}
+              className="w-20 -rotate-90 accent-zinc-300 cursor-pointer"
+            />
+          </div>
+        </div>
+
+        {/* Inline Bottom-Right Horizontal Zoom Slider */}
+        <div className="hidden md:flex items-center gap-2 absolute right-11 bottom-3 z-20 px-2.5 h-6 rounded-full bg-black/35 border border-white/10">
+          <input
+            type="range"
+            aria-label="Zoom ngang"
+            min={60}
+            max={560}
+            value={pxPerSec}
+            onChange={(e) => setPxPerSec(Number(e.target.value))}
+            className="w-24 accent-zinc-300 cursor-pointer"
           />
         </div>
-        <span className="text-[11px] font-mono-num text-[#CBD5E1] min-w-[38px] text-right">
-          {focusNote && !focusNote.isUnvoiced ? `${focusCents > 0 ? '+' : ''}${focusCents}c` : '0c'}
-        </span>
-      </div>
 
-      {/* Vovious Floating Selection Quick-Action Strip */}
-      {selectedIds.size > 0 && (
-        <div className="absolute left-1/2 -translate-x-1/2 bottom-[60px] z-20 flex items-center gap-1 px-2 py-1 rounded-lg bg-[#151921]/95 border border-white/[0.12] shadow-xl backdrop-blur-md">
-          <span className="px-2 text-[11px] font-mono-num text-[#98A2B3] whitespace-nowrap">
-            {selectedIds.size} nốt
-          </span>
-          <span className="h-4 w-px bg-white/10" />
-          <button
-            type="button"
-            onClick={onQuickSnapSelected}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-orange-300 hover:bg-orange-500/15 rounded cursor-pointer whitespace-nowrap"
+        {/* Subtle Hover Info Readout */}
+        {hoverInfo && !dragRef.current && (
+          <div
+            className="pointer-events-none absolute z-20 px-2.5 py-1 rounded bg-[#18181B]/95 border border-white/15 shadow-lg text-[11px] font-mono-num text-[#F4F4F5] whitespace-nowrap"
+            style={{
+              left: clamp(hoverInfo.x + 14, KEY_RAIL_W + 8, size.width - 210),
+              top: Math.max(gridTop + 8, hoverInfo.y - 42),
+            }}
           >
-            <Magnet className="w-3 h-3" />
-            <span>Khóa Scale</span>
-          </button>
-          <button
-            type="button"
-            onClick={onQuickFlattenSelected}
-            className="px-2.5 py-1 text-[11px] font-medium text-[#E4E7EC] hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
-          >
-            Phẳng Drift
-          </button>
-          <button
-            type="button"
-            onClick={() => onQuickFormantStep(-1)}
-            className="px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/15 rounded cursor-pointer whitespace-nowrap"
-          >
-            Formant -
-          </button>
-          <button
-            type="button"
-            onClick={() => onQuickFormantStep(1)}
-            className="px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/15 rounded cursor-pointer whitespace-nowrap"
-          >
-            Formant +
-          </button>
-          <button
-            type="button"
-            onClick={onQuickResetSelected}
-            className="px-2.5 py-1 text-[11px] font-medium text-[#98A2B3] hover:text-white hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
-          >
-            Về gốc
-          </button>
-        </div>
-      )}
+            {midiToNoteName(hoverInfo.note.targetMidi)} · {focusCents > 0 ? `+${focusCents}` : focusCents}c ·{' '}
+            {Math.round(midiToFreq(hoverInfo.note.targetMidi, refA4))} Hz
+          </div>
+        )}
 
-      {/* Vovious Floating Bottom Center Tool Dock */}
-      <div className="absolute left-1/2 -translate-x-1/2 bottom-3 z-20 flex items-center gap-0.5 p-1 rounded-xl bg-[#13161D]/95 border border-white/[0.12] shadow-2xl backdrop-blur-md">
-        {DOCK_TOOLS.map((tool) => {
-          const Icon = tool.icon;
-          const active = activeTool === tool.id;
-          return (
+        {/* Quick-Edit Floating Bar when 1+ notes are selected */}
+        {selectedIds.size > 0 && (
+          <div className="absolute left-1/2 -translate-x-1/2 bottom-3 z-20 flex items-center gap-1 px-2 py-1 rounded-md bg-[#1F1F23]/95 border border-white/15 shadow-xl backdrop-blur-sm">
+            <span className="px-2 text-[11px] font-mono-num text-zinc-300 whitespace-nowrap">
+              {selectedIds.size} nốt
+            </span>
+            <span className="h-3.5 w-px bg-white/15" />
             <button
-              key={tool.id}
               type="button"
-              onClick={() => onSelectTool(tool.id)}
-              title={`${tool.label} (${tool.keyHint})`}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                active
-                  ? 'bg-orange-500 text-[#11141A] font-semibold'
-                  : 'text-[#98A2B3] hover:text-white hover:bg-white/[0.06]'
-              }`}
+              onClick={onQuickSnapSelected}
+              className="px-2 py-1 text-[11px] font-medium text-orange-300 hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{tool.label}</span>
+              Khóa Scale
             </button>
-          );
-        })}
+            <button
+              type="button"
+              onClick={onQuickFlattenSelected}
+              className="px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
+            >
+              Phẳng Drift
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuickFormantStep(-1)}
+              className="px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
+            >
+              Formant -
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuickFormantStep(1)}
+              className="px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
+            >
+              Formant +
+            </button>
+            <button
+              type="button"
+              onClick={onQuickResetSelected}
+              className="px-2 py-1 text-[11px] font-medium text-zinc-400 hover:text-white hover:bg-white/10 rounded cursor-pointer whitespace-nowrap"
+            >
+              Gốc
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Zoom Controls (bottom-right) */}
-      <div className="absolute right-3 bottom-3 z-20 flex items-center gap-1 bg-[#13161D]/92 border border-white/[0.08] rounded-lg p-1 backdrop-blur-md">
-        <button
-          type="button"
-          onClick={() => setPxPerSec((p) => Math.max(60, p * 0.8))}
-          title="Thu nhỏ ngang"
-          className="p-1 text-[#98A2B3] hover:text-white rounded cursor-pointer"
-        >
-          <Minus className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setPxPerSec(148);
-            setRowHeight(23);
-            setScrollX(0);
-          }}
-          title="Đặt lại góc nhìn"
-          className="p-1 text-[#98A2B3] hover:text-white rounded cursor-pointer"
-        >
-          <RotateCcw className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setPxPerSec((p) => Math.min(480, p * 1.25))}
-          title="Phóng to ngang"
-          className="p-1 text-[#98A2B3] hover:text-white rounded cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </button>
+      {/* Bottom Full-Width Minimap / Overview Navigator Strip (exact Vovious!) */}
+      <div className="shrink-0 h-[74px] border-t border-black/60 bg-[#222225] relative">
+        <canvas
+          ref={minimapRef}
+          style={{ width: size.width, height: MINIMAP_H }}
+          className="block cursor-grab active:cursor-grabbing"
+          onPointerDown={handleMinimapDown}
+          onPointerMove={handleMinimapMove}
+          onPointerUp={handleMinimapUp}
+        />
       </div>
-
-      {aiPreviewNotes && (
-        <div className="absolute right-3 top-[82px] z-20 px-3 py-1.5 rounded-md bg-teal-500/15 border border-teal-500/40 text-teal-200 text-[12px] font-medium">
-          Xem trước AI Tuning (viền xanh nét đứt)
-        </div>
-      )}
     </div>
   );
 };

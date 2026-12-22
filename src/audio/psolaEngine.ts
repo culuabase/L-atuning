@@ -77,7 +77,9 @@ function readLinear(data: Float32Array, pos: number): number {
 export function renderProcessedBuffer(
   source: AudioBuffer,
   notes: VocalNote[],
-  bypass: boolean
+  bypass: boolean,
+  globalPitchShiftSt = 0,
+  globalFormantShiftSt = 0
 ): AudioBuffer {
   const sampleRate = source.sampleRate;
   const len = source.length;
@@ -91,12 +93,9 @@ export function renderProcessedBuffer(
     return outBuf;
   }
 
-  // Copy original untouched regions first so silence/untracked tails stay pristine
   outData.set(srcData);
 
   const sorted = [...notes].sort((a, b) => a.startTime - b.startTime);
-
-  // Dual-tap overlap-add pitch shifter per note region (Hann-windowed, ~42ms grain)
   const grainSamples = Math.round(sampleRate * 0.044);
   const crossfadeSamples = Math.round(sampleRate * 0.012);
 
@@ -109,7 +108,6 @@ export function renderProcessedBuffer(
     if (segLen <= 16) continue;
 
     if (note.isUnvoiced) {
-      // Independent sibilance/breath gain (zero pitch shift!)
       const gain = Math.pow(10, (note.sibilanceGainDb + note.gainDb) / 20);
       for (let i = startIdx; i < endIdx; i++) {
         outData[i] = srcData[i] * gain;
@@ -118,27 +116,26 @@ export function renderProcessedBuffer(
     }
 
     const totalGain = Math.pow(10, note.gainDb / 20);
-    // Quick check if note has near-zero pitch shift & no formant/gain change
+    const totalFormant = note.formantShift + globalFormantShiftSt;
     const maxShiftAbs =
-      Math.abs(note.targetMidi - note.originalMidi) +
+      Math.abs(note.targetMidi - note.originalMidi + globalPitchShiftSt) +
       note.driftFlatten * 0.5 +
       Math.abs(note.vibratoScale - 1) * 0.5 +
-      Math.abs(note.formantShift) * 0.1;
+      Math.abs(totalFormant) * 0.1;
 
     if (maxShiftAbs < 0.02 && Math.abs(note.gainDb) < 0.1) {
       continue;
     }
 
-    // Dual-head phase-coherent overlap-add shifter
     let phase = 0;
-    // Simple 1-pole formant tilt compensation coefficient
-    const tiltAmount = Math.max(-0.45, Math.min(0.45, (note.formantShift - (note.targetMidi - note.originalMidi) * 0.45) * 0.032));
+    const effectiveShiftForTilt = note.targetMidi - note.originalMidi + globalPitchShiftSt;
+    const tiltAmount = Math.max(-0.48, Math.min(0.48, (totalFormant - effectiveShiftForTilt * 0.45) * 0.032));
     let prevFilt = 0;
 
     for (let k = 0; k < segLen; k++) {
       const i = startIdx + k;
       const t = i / sampleRate;
-      const shiftSt = computeShiftSemitonesAt(note, prev, t);
+      const shiftSt = Math.max(-18, Math.min(18, computeShiftSemitonesAt(note, prev, t) + globalPitchShiftSt));
       const ratio = Math.pow(2, shiftSt / 12);
 
       const rateDiff = ratio - 1;

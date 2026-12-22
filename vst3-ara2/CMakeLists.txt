@@ -5,7 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_subdirectory(JUCE)
-juce_set_ara_sdk_path("${CMAKE_CURRENT_SOURCE_DIR}/ARA_SDK")
+
+if(DEFINED ENV{ARA_SDK_PATH})
+    juce_set_ara_sdk_path("$ENV{ARA_SDK_PATH}")
+else()
+    juce_set_ara_sdk_path("${CMAKE_CURRENT_SOURCE_DIR}/ARA_SDK")
+endif()
 
 juce_add_plugin(LuaTuning
     COMPANY_NAME "LuaTuning Audio"
@@ -22,10 +27,7 @@ juce_add_plugin(LuaTuning
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
     VST3_CATEGORIES "Fx" "Pitch Shift" "Vocal"
-    ARA_FACTORY_ID "com.luatuning.ara.factory"
-    ARA_DOCUMENT_ARCHIVE_ID "com.luatuning.ara.archive.v1"
-    ARA_COMPATIBLE_ARCHIVE_IDS ""
-    ARA_ANALYSIS_TYPES "ARA::kARAAnalysisTypeNotePitch"
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes
 )
 
 target_sources(LuaTuning PRIVATE
@@ -40,9 +42,11 @@ target_compile_definitions(LuaTuning PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
-    JucePlugin_Enable_ARA=1
 )
+
+if(MSVC)
+    target_compile_options(LuaTuning PRIVATE /utf-8)
+endif()
 
 target_link_libraries(LuaTuning PRIVATE
     juce::juce_audio_utils

@@ -17,7 +17,7 @@ void VoxeraAudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.setColour(juce::Colour(0xfff1f4f9));
     g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
-    g.drawText(juce::String("LửaTuning  v") + voxera::config::kPluginVersion + "  |  ARA 2 Vocal Engine",
+    g.drawText(juce::String(juce::CharPointer_UTF8("L\xE1\xBB\xAD" "aTuning  v")) + voxera::config::kPluginVersion + "  |  ARA 2 Vocal Engine",
                20, 14, getWidth() - 40, 24, juce::Justification::left);
 
     g.setColour(juce::Colour(0xfff97316));

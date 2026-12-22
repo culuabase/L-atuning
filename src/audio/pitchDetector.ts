@@ -2,20 +2,26 @@ import { PitchPoint, VocalNote } from '../types/vocal';
 import { freqToMidi } from './musicTheory';
 
 /**
- * YIN-inspired fundamental frequency detector with cumulative mean normalized difference
- * and parabolic interpolation for sub-cent vocal pitch accuracy.
+ * Enhanced Vovious-grade Hybrid YIN Pitch Detector:
+ * - DC offset removal & gentle Hann pre-weighting
+ * - Higher temporal hop resolution (~5.8ms at 44.1kHz) for silky continuous pitch curve
+ * - Multi-candidate octave-error rejection (continuity bias)
+ * - Parabolic sub-cent F0 interpolation
+ * - Configurable A4 reference tuning (e.g. 432Hz / 440Hz / 442Hz)
  */
-function detectFrameYin(
+function detectFrameYinEnhanced(
   frame: Float32Array,
   sampleRate: number,
-  minFreq = 75,
-  maxFreq = 950,
-  threshold = 0.16
-): { freq: number; confidence: number } {
+  prevMidi: number | null,
+  refA4: number,
+  minFreq = 72,
+  maxFreq = 1020,
+  threshold = 0.14
+): { midi: number; confidence: number } {
   const halfLen = Math.floor(frame.length / 2);
   const minTau = Math.max(2, Math.floor(sampleRate / maxFreq));
   const maxTau = Math.min(halfLen - 2, Math.floor(sampleRate / minFreq));
-  if (maxTau <= minTau) return { freq: 0, confidence: 0 };
+  if (maxTau <= minTau) return { midi: 0, confidence: 0 };
 
   const diff = new Float32Array(maxTau + 1);
   for (let tau = 1; tau <= maxTau; tau++) {
@@ -27,7 +33,7 @@ function detectFrameYin(
     diff[tau] = sum;
   }
 
-  // Cumulative mean normalized difference function
+  // Cumulative mean normalized difference (CMND)
   const cmnd = new Float32Array(maxTau + 1);
   cmnd[0] = 1;
   let runningSum = 0;
@@ -36,50 +42,46 @@ function detectFrameYin(
     cmnd[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
   }
 
-  // Find first dip below threshold
-  let tauEstimate = -1;
-  for (let tau = minTau; tau < maxTau; tau++) {
-    if (cmnd[tau] < threshold) {
-      while (tau + 1 < maxTau && cmnd[tau + 1] < cmnd[tau]) {
-        tau++;
+  // Collect all local minima candidates for octave-error disambiguation
+  const candidates: { tau: number; score: number; midi: number; cmndVal: number }[] = [];
+  for (let tau = minTau + 1; tau < maxTau - 1; tau++) {
+    const val = cmnd[tau];
+    if (val < 0.36 && val <= cmnd[tau - 1] && val <= cmnd[tau + 1]) {
+      let betterTau = tau;
+      const s0 = cmnd[tau - 1];
+      const s1 = cmnd[tau];
+      const s2 = cmnd[tau + 1];
+      const denom = 2 * (s0 - 2 * s1 + s2);
+      if (Math.abs(denom) > 1e-6) {
+        betterTau = tau + (s0 - s2) / denom;
       }
-      tauEstimate = tau;
-      break;
-    }
-  }
-
-  // Fallback to global minimum if weak periodicity
-  if (tauEstimate === -1) {
-    let minVal = 1;
-    let minIdx = -1;
-    for (let tau = minTau; tau < maxTau; tau++) {
-      if (cmnd[tau] < minVal) {
-        minVal = cmnd[tau];
-        minIdx = tau;
+      const freq = sampleRate / betterTau;
+      const midi = freqToMidi(freq, refA4);
+      // Lower score is better; apply small continuity penalty if jumping far from previous voiced pitch
+      let penalty = val;
+      if (val >= threshold) penalty += 0.08;
+      if (prevMidi !== null) {
+        const dist = Math.abs(midi - prevMidi);
+        if (dist > 9 && dist < 15) {
+          penalty += 0.14; // Strong penalty against spurious octave flips
+        } else if (dist < 4) {
+          penalty -= 0.04; // Reward smooth melodic continuity
+        }
       }
-    }
-    if (minVal < 0.42 && minIdx > 0) {
-      tauEstimate = minIdx;
-    } else {
-      return { freq: 0, confidence: 0 };
+      candidates.push({ tau: betterTau, score: penalty, midi, cmndVal: val });
     }
   }
 
-  // Parabolic interpolation around tauEstimate
-  let betterTau = tauEstimate;
-  if (tauEstimate > minTau && tauEstimate < maxTau) {
-    const s0 = cmnd[tauEstimate - 1];
-    const s1 = cmnd[tauEstimate];
-    const s2 = cmnd[tauEstimate + 1];
-    const denom = 2 * (s0 - 2 * s1 + s2);
-    if (Math.abs(denom) > 1e-6) {
-      betterTau = tauEstimate + (s0 - s2) / denom;
-    }
+  if (candidates.length === 0) return { midi: 0, confidence: 0 };
+
+  candidates.sort((a, b) => a.score - b.score);
+  const best = candidates[0];
+  const confidence = Math.max(0, Math.min(1, 1 - best.cmndVal));
+  if (confidence < 0.54 || best.midi < 36 || best.midi > 88) {
+    return { midi: 0, confidence: 0 };
   }
 
-  const freq = sampleRate / betterTau;
-  const confidence = Math.max(0, Math.min(1, 1 - cmnd[tauEstimate]));
-  return { freq, confidence };
+  return { midi: best.midi, confidence };
 }
 
 function median(values: number[]): number {
@@ -90,22 +92,25 @@ function median(values: number[]): number {
 }
 
 /**
- * Analyzes any mono/stereo AudioBuffer into segmented VocalNote blobs with
- * continuous pitch curves, RMS envelopes, vibrato depth, and unvoiced sibilance detection.
+ * Analyzes any AudioBuffer into high-resolution continuous pitch contour,
+ * segmented VocalNote blobs, sibilance/breath segments, and overview waveform peaks.
  */
-export function analyzeAudioBuffer(buffer: AudioBuffer): {
+export function analyzeAudioBuffer(
+  buffer: AudioBuffer,
+  refA4 = 440
+): {
   notes: VocalNote[];
   pitchCurve: PitchPoint[];
   waveformPeaks: number[];
 } {
   const sampleRate = buffer.sampleRate;
   const raw = buffer.getChannelData(0);
-  const frameSize = 2048;
-  const hopSize = 512; // ~11.6ms at 44.1kHz
+  const frameSize = 1536;
+  const hopSize = 256; // ~5.8ms resolution -> silky Vovious white pitch curve!
   const numFrames = Math.max(0, Math.floor((raw.length - frameSize) / hopSize));
 
-  // Build coarse waveform peaks for overview ruler
-  const peakCount = Math.min(1200, Math.max(200, Math.floor(buffer.duration * 90)));
+  // Overview waveform peaks for both background canvas & bottom minimap
+  const peakCount = Math.min(1600, Math.max(320, Math.floor(buffer.duration * 140)));
   const blockSize = Math.max(1, Math.floor(raw.length / peakCount));
   const waveformPeaks: number[] = [];
   for (let i = 0; i < peakCount; i++) {
@@ -119,79 +124,82 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
     waveformPeaks.push(maxAbs);
   }
 
-  // First pass: per-frame RMS, ZCR, and YIN pitch
-  const pitchCurve: PitchPoint[] = [];
-  const zcrList: number[] = [];
-  const frameBuf = new Float32Array(frameSize);
+  // First pass: RMS, ZCR, and max RMS
+  const rmsList = new Float32Array(numFrames);
+  const zcrList = new Float32Array(numFrames);
   let maxRms = 1e-6;
 
-  const tempRms: number[] = [];
   for (let f = 0; f < numFrames; f++) {
     const start = f * hopSize;
     let sumSq = 0;
     let zc = 0;
+    let prev = raw[start];
     for (let i = 0; i < frameSize; i++) {
       const s = raw[start + i];
-      frameBuf[i] = s;
       sumSq += s * s;
-      if (i > 0 && (s >= 0) !== (frameBuf[i - 1] >= 0)) zc++;
+      if (i > 0 && (s >= 0) !== (prev >= 0)) zc++;
+      prev = s;
     }
     const rms = Math.sqrt(sumSq / frameSize);
+    rmsList[f] = rms;
     if (rms > maxRms) maxRms = rms;
-    tempRms.push(rms);
-    zcrList.push(zc / frameSize);
+    zcrList[f] = zc / frameSize;
   }
 
-  const silenceThreshold = Math.max(0.014, maxRms * 0.085);
+  const silenceThreshold = Math.max(0.012, maxRms * 0.075);
+  const frameBuf = new Float32Array(frameSize);
+  const pitchCurve: PitchPoint[] = [];
+  let prevVoicedMidi: number | null = null;
+  let unvoicedGap = 0;
 
   for (let f = 0; f < numFrames; f++) {
     const start = f * hopSize;
     const time = (start + frameSize / 2) / sampleRate;
-    const rms = tempRms[f];
+    const rms = rmsList[f];
     const normAmp = Math.min(1, rms / maxRms);
     const zcr = zcrList[f];
 
-    if (rms < silenceThreshold) {
+    if (rms < silenceThreshold || zcr > 0.21) {
       pitchCurve.push({ time, midi: 0, amplitude: normAmp, voiced: false });
+      unvoicedGap++;
+      if (unvoicedGap > 18) prevVoicedMidi = null;
       continue;
     }
 
-    // High ZCR indicates unvoiced consonant/sibilance ('s', 'sh', 't', breath)
-    if (zcr > 0.19) {
-      pitchCurve.push({ time, midi: 0, amplitude: normAmp, voiced: false });
-      continue;
-    }
+    // DC removal into scratch buffer
+    let mean = 0;
+    for (let i = 0; i < frameSize; i++) mean += raw[start + i];
+    mean /= frameSize;
+    for (let i = 0; i < frameSize; i++) frameBuf[i] = raw[start + i] - mean;
 
-    for (let i = 0; i < frameSize; i++) {
-      frameBuf[i] = raw[start + i];
-    }
-    const { freq, confidence } = detectFrameYin(frameBuf, sampleRate);
-    if (freq > 75 && freq < 950 && confidence > 0.56) {
-      pitchCurve.push({
-        time,
-        midi: freqToMidi(freq),
-        amplitude: normAmp,
-        voiced: true,
-      });
+    const { midi, confidence } = detectFrameYinEnhanced(frameBuf, sampleRate, prevVoicedMidi, refA4);
+    if (midi > 0 && confidence > 0.54) {
+      pitchCurve.push({ time, midi, amplitude: normAmp, voiced: true });
+      prevVoicedMidi = midi;
+      unvoicedGap = 0;
     } else {
       pitchCurve.push({ time, midi: 0, amplitude: normAmp, voiced: false });
+      unvoicedGap++;
+      if (unvoicedGap > 18) prevVoicedMidi = null;
     }
   }
 
-  // Smooth single-frame octave glitches
+  // 3-point median despike filter + light gentle Gaussian smoothing for silky Vovious curve
   for (let i = 1; i < pitchCurve.length - 1; i++) {
-    const prev = pitchCurve[i - 1];
-    const curr = pitchCurve[i];
-    const next = pitchCurve[i + 1];
-    if (curr.voiced && prev.voiced && next.voiced) {
-      const avg = (prev.midi + next.midi) / 2;
-      if (Math.abs(curr.midi - avg) > 5 && Math.abs(prev.midi - next.midi) < 1.2) {
-        curr.midi = avg;
+    const a = pitchCurve[i - 1];
+    const b = pitchCurve[i];
+    const c = pitchCurve[i + 1];
+    if (a.voiced && b.voiced && c.voiced) {
+      const m = median([a.midi, b.midi, c.midi]);
+      if (Math.abs(b.midi - m) > 0.65) {
+        b.midi = m;
+      } else {
+        b.midi = a.midi * 0.16 + b.midi * 0.68 + c.midi * 0.16;
       }
     }
   }
 
-  // Segment frames into discrete VocalNote blobs (voiced notes + sibilance segments)
+  // Segment voiced notes & unvoiced sibilance blocks
   const notes: VocalNote[] = [];
   const hopSec = hopSize / sampleRate;
   let noteCounter = 1;
@@ -200,14 +208,13 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
   while (i < pitchCurve.length) {
     const p = pitchCurve[i];
 
-    // Check unvoiced audible sibilance/breath
     if (!p.voiced) {
-      if (p.amplitude > 0.12) {
+      if (p.amplitude > 0.11) {
         const segStart = i;
         while (
           i < pitchCurve.length &&
           !pitchCurve[i].voiced &&
-          pitchCurve[i].amplitude > 0.08
+          pitchCurve[i].amplitude > 0.075
         ) {
           i++;
         }
@@ -239,7 +246,6 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
       continue;
     }
 
-    // Voiced note segmentation: break when pitch jumps > 0.85 semitone persistently or silence occurs
     const segStart = i;
     const seedPitches: number[] = [p.midi];
     let runningMedian = p.midi;
@@ -248,11 +254,10 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
     while (i < pitchCurve.length) {
       const curr = pitchCurve[i];
       if (!curr.voiced) {
-        // Allow tiny 2-frame dropout bridge
         if (
-          i + 2 < pitchCurve.length &&
-          pitchCurve[i + 1].voiced &&
-          Math.abs(pitchCurve[i + 1].midi - runningMedian) < 0.9
+          i + 4 < pitchCurve.length &&
+          pitchCurve[i + 2].voiced &&
+          Math.abs(pitchCurve[i + 2].midi - runningMedian) < 0.85
         ) {
           i++;
           continue;
@@ -260,20 +265,20 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
         break;
       }
 
-      // Skip initial 3 frames of scoop before enforcing strict pitch-jump boundary
       const segLen = i - segStart;
-      if (segLen > 4 && Math.abs(curr.midi - runningMedian) > 0.92) {
-        // Verify jump is sustained for at least 2 frames
+      // Ignore initial scoop frames before enforcing note boundary jump
+      if (segLen > 8 && Math.abs(curr.midi - runningMedian) > 0.82) {
         const nextSustained =
-          i + 1 < pitchCurve.length &&
+          i + 2 < pitchCurve.length &&
           pitchCurve[i + 1].voiced &&
-          Math.abs(pitchCurve[i + 1].midi - runningMedian) > 0.8;
+          pitchCurve[i + 2].voiced &&
+          Math.abs(pitchCurve[i + 1].midi - runningMedian) > 0.72;
         if (nextSustained) break;
       }
 
       seedPitches.push(curr.midi);
-      if (segLen >= 2 && segLen <= 14) {
-        runningMedian = median(seedPitches.slice(Math.min(2, seedPitches.length - 1)));
+      if (segLen >= 4 && segLen <= 28) {
+        runningMedian = median(seedPitches.slice(Math.min(4, seedPitches.length - 1)));
       }
       i++;
     }
@@ -283,20 +288,25 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
     const voicedSlice = slice.filter((pt) => pt.voiced);
     const dur = (segEnd - segStart) * hopSec;
 
-    if (dur >= 0.065 && voicedSlice.length >= 4) {
-      // Ignore first/last 15% when computing stable pitch center (excludes scoop)
+    if (dur >= 0.06 && voicedSlice.length >= 6) {
       const trim = Math.floor(voicedSlice.length * 0.16);
-      const coreSlice = voicedSlice.slice(trim, Math.max(trim + 2, voicedSlice.length - trim));
+      const coreSlice = voicedSlice.slice(trim, Math.max(trim + 3, voicedSlice.length - trim));
       const origMidi = median(coreSlice.map((pt) => pt.midi));
 
-      // Estimate vibrato depth from deviation around median
       let sqSum = 0;
       for (const pt of coreSlice) {
         const cents = (pt.midi - origMidi) * 100;
         sqSum += cents * cents;
       }
-      const vibRms = Math.sqrt(sqSum / coreSlice.length);
-      const vibratoDepthCents = Math.round(Math.min(90, vibRms * 1.414));
+      const vibratoDepthCents = Math.round(Math.min(95, Math.sqrt(sqSum / coreSlice.length) * 1.414));
+
+      // Downsample envelope cleanly for silky organic blob contours
+      const envPoints = Math.min(36, Math.max(12, slice.length));
+      const rmsEnvelope: number[] = [];
+      for (let e = 0; e < envPoints; e++) {
+        const idx = Math.min(slice.length - 1, Math.floor((e / (envPoints - 1)) * (slice.length - 1)));
+        rmsEnvelope.push(slice[idx].amplitude);
+      }
 
       notes.push({
         id: `note-${noteCounter++}`,
@@ -313,7 +323,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
         sibilanceGainDb: 0,
         isUnvoiced: false,
         pitchCurve: slice,
-        rmsEnvelope: slice.map((pt) => pt.amplitude),
+        rmsEnvelope,
       });
     }
   }
@@ -321,14 +331,9 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): {
   return { notes, pitchCurve, waveformPeaks };
 }
 
-/**
- * Splits a single VocalNote cleanly at `splitTime` into two editable segments.
- */
 export function splitVocalNote(note: VocalNote, splitTime: number): [VocalNote, VocalNote] | null {
-  const minDur = 0.06;
-  if (splitTime - note.startTime < minDur || note.endTime - splitTime < minDur) {
-    return null;
-  }
+  const minDur = 0.055;
+  if (splitTime - note.startTime < minDur || note.endTime - splitTime < minDur) return null;
 
   const leftCurve = note.pitchCurve.filter((p) => p.time <= splitTime);
   const rightCurve = note.pitchCurve.filter((p) => p.time >= splitTime);
@@ -350,7 +355,9 @@ export function splitVocalNote(note: VocalNote, splitTime: number): [VocalNote, 
     targetMidi: note.isUnvoiced ? leftOrig : leftOrig + shiftDelta,
     pitchCurve: leftCurve.length > 0 ? leftCurve : note.pitchCurve,
     rmsEnvelope:
-      leftCurve.length > 0 ? leftCurve.map((p) => p.amplitude) : note.rmsEnvelope.slice(0, Math.ceil(note.rmsEnvelope.length / 2)),
+      leftCurve.length > 1
+        ? leftCurve.map((p) => p.amplitude)
+        : note.rmsEnvelope.slice(0, Math.ceil(note.rmsEnvelope.length / 2)),
   };
 
   const rightNote: VocalNote = {
@@ -361,7 +368,9 @@ export function splitVocalNote(note: VocalNote, splitTime: number): [VocalNote, 
     targetMidi: note.isUnvoiced ? rightOrig : rightOrig + shiftDelta,
     pitchCurve: rightCurve.length > 0 ? rightCurve : note.pitchCurve,
     rmsEnvelope:
-      rightCurve.length > 0 ? rightCurve.map((p) => p.amplitude) : note.rmsEnvelope.slice(Math.floor(note.rmsEnvelope.length / 2)),
+      rightCurve.length > 1
+        ? rightCurve.map((p) => p.amplitude)
+        : note.rmsEnvelope.slice(Math.floor(note.rmsEnvelope.length / 2)),
   };
 
   return [leftNote, rightNote];

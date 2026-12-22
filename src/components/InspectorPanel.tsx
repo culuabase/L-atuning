@@ -1,322 +1,433 @@
-import React from 'react';
-import { RotateCcw, Wand2 } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { ChevronDown, Check } from 'lucide-react';
 import {
   NOTE_NAMES,
   SCALE_LABELS,
-  TUNING_PRESETS,
-  midiToNoteName,
+  detectTopScales,
 } from '../audio/musicTheory';
+import { getAppVersion } from '../config/version';
 import {
-  MacroTuningParams,
+  DoubleClickSnapMode,
+  GridDivision,
+  MainVoiceSettings,
   ScaleConfig,
   ScaleType,
+  TimeDisplayMode,
   VocalNote,
 } from '../types/vocal';
-import { getAppVersion } from '../config/version';
 
 interface InspectorPanelProps {
+  notes: VocalNote[];
+  timeDisplayMode: TimeDisplayMode;
+  onChangeTimeDisplay: (m: TimeDisplayMode) => void;
+  beatsPerBar: number;
+  onChangeBeatsPerBar: (b: number) => void;
+  bpm: number;
+  onChangeBpm: (bpm: number) => void;
+  gridDivision: GridDivision;
+  onChangeGridDivision: (g: GridDivision) => void;
+  snapCycle: boolean;
+  onToggleSnapCycle: () => void;
+  pitchMode: 'chromatic' | 'scale';
+  onChangePitchMode: (m: 'chromatic' | 'scale') => void;
+  refA4: number;
+  onChangeRefA4: (hz: number) => void;
   scale: ScaleConfig;
   onChangeScale: (scale: ScaleConfig) => void;
-  onAutoDetectKey: () => void;
-  macros: MacroTuningParams;
-  onChangeMacros: (macros: MacroTuningParams, applyNow: boolean) => void;
-  onApplyPreset: (presetId: string) => void;
-  selectedNotes: VocalNote[];
-  onUpdateSelectedNotes: (patch: Partial<VocalNote>) => void;
-  onResetSelectedNotes: () => void;
-  onOpenAIView: () => void;
+  showScaleColors: boolean;
+  onToggleShowScaleColors: () => void;
+  snapToSemitones: boolean;
+  onToggleSnapToSemitones: () => void;
+  doubleClickSnap: DoubleClickSnapMode;
+  onChangeDoubleClickSnap: (m: DoubleClickSnapMode) => void;
+  mainVoice: MainVoiceSettings;
+  onChangeMainVoice: (mv: MainVoiceSettings) => void;
+  uiBrightness: number;
+  onChangeUiBrightness: (val: number) => void;
+  previewSound: boolean;
+  onTogglePreviewSound: () => void;
   nextExportTag: string;
 }
 
 const SCALE_KEYS = Object.keys(SCALE_LABELS) as ScaleType[];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  notes,
+  timeDisplayMode,
+  onChangeTimeDisplay,
+  beatsPerBar,
+  onChangeBeatsPerBar,
+  bpm,
+  onChangeBpm,
+  gridDivision,
+  onChangeGridDivision,
+  snapCycle,
+  onToggleSnapCycle,
+  pitchMode,
+  onChangePitchMode,
+  refA4,
+  onChangeRefA4,
   scale,
   onChangeScale,
-  onAutoDetectKey,
-  macros,
-  onChangeMacros,
-  onApplyPreset,
-  selectedNotes,
-  onUpdateSelectedNotes,
-  onResetSelectedNotes,
-  onOpenAIView,
+  showScaleColors,
+  onToggleShowScaleColors,
+  snapToSemitones,
+  onToggleSnapToSemitones,
+  doubleClickSnap,
+  onChangeDoubleClickSnap,
+  mainVoice,
+  onChangeMainVoice,
+  uiBrightness,
+  onChangeUiBrightness,
+  previewSound,
+  onTogglePreviewSound,
   nextExportTag,
 }) => {
-  const firstNote = selectedNotes[0] ?? null;
-  const voicedSelected = selectedNotes.filter((n) => !n.isUnvoiced);
-  const shiftCents =
-    firstNote && !firstNote.isUnvoiced
-      ? Math.round((firstNote.targetMidi - firstNote.originalMidi) * 100)
-      : 0;
+  const [showDetected, setShowDetected] = useState(false);
+
+  const detectedScales = useMemo(
+    () => (showDetected ? detectTopScales(notes, 5) : []),
+    [notes, showDetected]
+  );
 
   return (
-    <aside className="w-[292px] shrink-0 bg-[#14171D] border-l border-white/[0.08] flex flex-col overflow-y-auto">
-      {/* Section 1: Key & Scale */}
-      <div className="p-4 border-b border-white/[0.06] space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[12px] font-semibold text-[#E4E7EC]">Giọng & thang âm</h2>
-          <button
-            type="button"
-            onClick={onAutoDetectKey}
-            className="text-[11px] font-medium text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
-          >
-            Dò tông tự động
-          </button>
-        </div>
+    <aside className="w-[264px] shrink-0 bg-[#303033] border-l border-black/55 flex flex-col overflow-y-auto text-[12px] text-zinc-200 select-none">
+      {/* Section: Time */}
+      <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5">
+        <h3 className="text-[11px] font-semibold text-zinc-400">Time</h3>
 
-        <div className="grid grid-cols-5 gap-2">
-          <select
-            value={scale.root}
-            onChange={(e) => onChangeScale({ ...scale, root: Number(e.target.value) })}
-            aria-label="Nốt chủ âm"
-            className="col-span-2 h-8 px-2 text-[12px] font-mono-num bg-[#0E1014] border border-white/[0.08] rounded-md text-[#F1F4F9] focus:outline-none focus:border-amber-500/60 cursor-pointer"
-          >
-            {NOTE_NAMES.map((name, idx) => (
-              <option key={name} value={idx}>
-                {name}
-              </option>
-            ))}
-          </select>
-          <select
-            value={scale.type}
-            onChange={(e) => onChangeScale({ ...scale, type: e.target.value as ScaleType })}
-            aria-label="Loại thang âm"
-            className="col-span-3 h-8 px-2 text-[12px] bg-[#0E1014] border border-white/[0.08] rounded-md text-[#F1F4F9] focus:outline-none focus:border-amber-500/60 cursor-pointer"
-          >
-            {SCALE_KEYS.map((k) => (
-              <option key={k} value={k}>
-                {SCALE_LABELS[k]}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Section 2: Auto Pitch Macro Controls */}
-      <div className="p-4 border-b border-white/[0.06] space-y-3.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[12px] font-semibold text-[#E4E7EC]">Chỉnh cao độ thông minh</h2>
-          <button
-            type="button"
-            onClick={onOpenAIView}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-400 hover:text-teal-300 cursor-pointer"
-          >
-            <Wand2 className="w-3 h-3" />
-            <span>AI Tuning</span>
-          </button>
-        </div>
-
-        <SliderRow
-          label="Cường độ kéo tông"
-          value={macros.correctionAmount}
-          min={0}
-          max={100}
-          unit="%"
-          onChange={(v) => onChangeMacros({ ...macros, correctionAmount: v }, true)}
-        />
-        <SliderRow
-          label="Làm mượt độ lệch (Drift)"
-          value={macros.driftSmooth}
-          min={0}
-          max={100}
-          unit="%"
-          onChange={(v) => onChangeMacros({ ...macros, driftSmooth: v }, true)}
-        />
-        <SliderRow
-          label="Tốc độ chuyển nốt"
-          value={macros.transitionSpeedMs}
-          min={0}
-          max={200}
-          unit=" ms"
-          onChange={(v) => onChangeMacros({ ...macros, transitionSpeedMs: v }, true)}
-        />
-        <SliderRow
-          label="Giữ độ rung (Vibrato)"
-          value={macros.vibratoKeep}
-          min={0}
-          max={150}
-          unit="%"
-          onChange={(v) => onChangeMacros({ ...macros, vibratoKeep: v }, true)}
-        />
-        <SliderRow
-          label="Độ tự nhiên (Humanize)"
-          value={macros.humanize}
-          min={0}
-          max={100}
-          unit="%"
-          onChange={(v) => onChangeMacros({ ...macros, humanize: v }, true)}
-        />
-
-        <label className="flex items-center justify-between pt-1 cursor-pointer">
-          <span className="text-[12px] text-[#98A2B3]">Khóa màu giọng (Formant Lock)</span>
-          <input
-            type="checkbox"
-            checked={macros.formantLock}
-            onChange={(e) => onChangeMacros({ ...macros, formantLock: e.target.checked }, true)}
-            className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+        <div className="flex items-center gap-5">
+          <VovCheck
+            checked={timeDisplayMode === 'beats'}
+            label="Beats"
+            onChange={() => onChangeTimeDisplay('beats')}
           />
-        </label>
-      </div>
+          <VovCheck
+            checked={timeDisplayMode === 'time'}
+            label="Time"
+            onChange={() => onChangeTimeDisplay('time')}
+          />
+        </div>
 
-      {/* Section 3: Selected Note Detail Inspector */}
-      <div className="p-4 border-b border-white/[0.06] space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[12px] font-semibold text-[#E4E7EC]">
-            {selectedNotes.length === 0
-              ? 'Chi tiết nốt'
-              : selectedNotes.length === 1
-                ? `Nốt đang chọn · ${firstNote?.isUnvoiced ? 'Âm gió' : midiToNoteName(firstNote!.targetMidi)}`
-                : `Đang chọn ${selectedNotes.length} nốt`}
-          </h2>
-          {selectedNotes.length > 0 && (
-            <button
-              type="button"
-              onClick={onResetSelectedNotes}
-              title="Đưa nốt về nguyên bản"
-              className="inline-flex items-center gap-1 text-[11px] text-[#98A2B3] hover:text-white cursor-pointer"
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-300">Beat</span>
+            <select
+              value={beatsPerBar}
+              onChange={(e) => onChangeBeatsPerBar(Number(e.target.value))}
+              aria-label="Nhịp phách"
+              className="h-6 px-1.5 bg-[#232326] border border-black/40 rounded text-[11px] font-mono-num text-zinc-100 focus:outline-none cursor-pointer"
             >
-              <RotateCcw className="w-3 h-3" />
-              <span>Gốc</span>
-            </button>
-          )}
-        </div>
+              <option value={4}>4/4</option>
+              <option value={3}>3/4</option>
+              <option value={6}>6/8</option>
+            </select>
+          </div>
 
-        {selectedNotes.length === 0 ? (
-          <p className="text-[12px] text-[#667085] leading-relaxed">
-            Nhấn chọn một hoặc nhiều khối nốt trên lưới để chỉnh tinh cao độ, độ rung, formant và âm gió.
-          </p>
-        ) : firstNote?.isUnvoiced && voicedSelected.length === 0 ? (
-          <SliderRow
-            label="Âm lượng hơi thở / sibilance"
-            value={firstNote.sibilanceGainDb}
-            min={-18}
-            max={6}
-            step={0.5}
-            unit=" dB"
-            teal
-            onChange={(v) => onUpdateSelectedNotes({ sibilanceGainDb: v })}
-          />
-        ) : (
-          <div className="space-y-3">
-            <SliderRow
-              label="Lệch so với gốc"
-              value={shiftCents}
-              min={-200}
-              max={200}
-              unit=" c"
-              onChange={(v) => {
-                if (!firstNote) return;
-                onUpdateSelectedNotes({ targetMidi: firstNote.originalMidi + v / 100 });
-              }}
-            />
-            <SliderRow
-              label="Độ rung (Vibrato)"
-              value={Math.round((firstNote?.vibratoScale ?? 1) * 100)}
-              min={0}
-              max={200}
-              unit="%"
-              onChange={(v) => onUpdateSelectedNotes({ vibratoScale: v / 100 })}
-            />
-            <SliderRow
-              label="Làm phẳng Drift"
-              value={Math.round((firstNote?.driftFlatten ?? 0) * 100)}
-              min={0}
-              max={100}
-              unit="%"
-              onChange={(v) => onUpdateSelectedNotes({ driftFlatten: v / 100 })}
-            />
-            <SliderRow
-              label="Màu giọng (Formant)"
-              value={firstNote?.formantShift ?? 0}
-              min={-12}
-              max={12}
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-300">Tempo</span>
+            <input
+              type="number"
+              min={45}
+              max={220}
               step={0.5}
-              unit=" st"
-              teal
-              onChange={(v) => onUpdateSelectedNotes({ formantShift: v })}
-            />
-            <SliderRow
-              label="Âm lượng nốt (Gain)"
-              value={firstNote?.gainDb ?? 0}
-              min={-12}
-              max={12}
-              step={0.5}
-              unit=" dB"
-              onChange={(v) => onUpdateSelectedNotes({ gainDb: v })}
+              value={bpm}
+              onChange={(e) => onChangeBpm(Math.max(45, Math.min(220, Number(e.target.value) || 120)))}
+              className="w-16 h-6 px-1.5 text-right bg-[#232326] border border-black/40 rounded text-[11px] font-mono-num text-zinc-100 focus:outline-none focus:border-zinc-500"
             />
           </div>
-        )}
-      </div>
-
-      {/* Section 4: Presets */}
-      <div className="p-4 space-y-2">
-        <h2 className="text-[12px] font-semibold text-[#E4E7EC] mb-2">Mẫu xử lý nhanh</h2>
-        <div className="space-y-1.5">
-          {TUNING_PRESETS.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => onApplyPreset(preset.id)}
-              className="w-full text-left px-3 py-2 rounded-md bg-[#0D0F13] hover:bg-[#1D222B] border border-white/[0.06] transition-colors cursor-pointer group"
-            >
-              <div className="text-[12px] font-medium text-[#E4E7EC] group-hover:text-orange-400 transition-colors">
-                {preset.name}
-              </div>
-              <div className="text-[11px] text-[#667085] leading-snug mt-0.5">
-                {preset.description}
-              </div>
-            </button>
-          ))}
         </div>
-      </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-300">Grid</span>
+            <select
+              value={gridDivision}
+              onChange={(e) => onChangeGridDivision(e.target.value as GridDivision)}
+              aria-label="Độ chia lưới"
+              className="h-6 px-1.5 bg-[#232326] border border-black/40 rounded text-[11px] font-mono-num text-zinc-100 focus:outline-none cursor-pointer"
+            >
+              <option value="1/4">1/4</option>
+              <option value="1/8">1/8</option>
+              <option value="1/16">1/16</option>
+              <option value="1/32">1/32</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+
+          <VovCheck
+            checked={snapCycle}
+            label="Snap Cycle"
+            onChange={onToggleSnapCycle}
+          />
+        </div>
+      </section>
+
+      {/* Section: Pitch */}
+      <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5">
+        <h3 className="text-[11px] font-semibold text-zinc-400">Pitch</h3>
+
+        <div className="flex items-center gap-5">
+          <VovCheck
+            checked={pitchMode === 'chromatic'}
+            label="Chromatic"
+            onChange={() => onChangePitchMode('chromatic')}
+          />
+          <VovCheck
+            checked={pitchMode === 'scale'}
+            label="Scale"
+            onChange={() => onChangePitchMode('scale')}
+          />
+        </div>
+
+        <div className="flex items-center justify-between">
+          <span className="text-zinc-300">Reference (A4)</span>
+          <input
+            type="number"
+            min={415}
+            max={466}
+            step={1}
+            value={refA4}
+            onChange={(e) => onChangeRefA4(Math.max(415, Math.min(466, Number(e.target.value) || 440)))}
+            className="w-16 h-6 px-2 text-right bg-[#232326] border border-black/40 rounded text-[11px] font-mono-num text-zinc-100 focus:outline-none focus:border-zinc-500"
+          />
+        </div>
+
+        <div className="grid grid-cols-5 gap-1.5">
+          <div className="col-span-2 relative">
+            <select
+              value={scale.root}
+              onChange={(e) => {
+                onChangeScale({ ...scale, root: Number(e.target.value) });
+                onChangePitchMode('scale');
+              }}
+              aria-label="Chủ âm"
+              className="w-full h-7 px-2 appearance-none bg-[#232326] border border-black/40 rounded text-[11px] text-zinc-100 focus:outline-none cursor-pointer"
+            >
+              {NOTE_NAMES.map((name, idx) => (
+                <option key={name} value={idx}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="w-3 h-3 text-zinc-400 pointer-events-none absolute right-1.5 top-2" />
+          </div>
+          <div className="col-span-3 relative">
+            <select
+              value={scale.type}
+              onChange={(e) => {
+                onChangeScale({ ...scale, type: e.target.value as ScaleType });
+                onChangePitchMode('scale');
+              }}
+              aria-label="Thang âm"
+              className="w-full h-7 px-2 appearance-none bg-[#232326] border border-black/40 rounded text-[11px] text-zinc-100 focus:outline-none cursor-pointer"
+            >
+              {SCALE_KEYS.map((k) => (
+                <option key={k} value={k}>
+                  {SCALE_LABELS[k]}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="w-3 h-3 text-zinc-400 pointer-events-none absolute right-1.5 top-2" />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowDetected((p) => !p)}
+          className={`w-full h-7 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+            showDetected
+              ? 'bg-[#3F3F46] border-white/25 text-white'
+              : 'bg-[#262629] hover:bg-[#3A3A40] border-black/45 text-zinc-200'
+          }`}
+        >
+          Show Detected Scales
+        </button>
+
+        {showDetected && (
+          <div className="rounded bg-[#222225] border border-black/50 p-1.5 space-y-1">
+            {detectedScales.map((cand) => {
+              const isCur = cand.scale.root === scale.root && cand.scale.type === scale.type;
+              return (
+                <button
+                  key={`${cand.scale.root}-${cand.scale.type}`}
+                  type="button"
+                  onClick={() => {
+                    onChangeScale(cand.scale);
+                    onChangePitchMode('scale');
+                  }}
+                  className={`w-full text-left px-2 py-1.5 rounded text-[11px] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                    isCur ? 'bg-orange-500/20 text-orange-200' : 'hover:bg-white/5 text-zinc-300'
+                  }`}
+                >
+                  <span className="truncate font-medium">{cand.label}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="w-10 h-1.5 bg-black/40 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-purple-400"
+                        style={{ width: `${Math.round(cand.confidence * 100)}%` }}
+                      />
+                    </div>
+                    <span className="font-mono-num text-[10px] text-zinc-400 w-7 text-right">
+                      {Math.round(cand.confidence * 100)}%
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="space-y-2 pt-0.5">
+          <VovCheck
+            checked={showScaleColors}
+            label="Show Scale Colors"
+            onChange={onToggleShowScaleColors}
+          />
+          <VovCheck
+            checked={snapToSemitones}
+            label="Snap To Semitones"
+            onChange={onToggleSnapToSemitones}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <span className="text-[11px] text-zinc-300 whitespace-nowrap">Double Click Snap</span>
+          <select
+            value={doubleClickSnap}
+            onChange={(e) => onChangeDoubleClickSnap(e.target.value as DoubleClickSnapMode)}
+            aria-label="Hành động double click"
+            className="h-6 px-1.5 bg-[#232326] border border-black/40 rounded text-[11px] text-zinc-100 focus:outline-none cursor-pointer"
+          >
+            <option value="pitch_center">Pitch Center</option>
+            <option value="scale_note">Scale Note</option>
+            <option value="zero_cents">Zero Cents</option>
+            <option value="flatten">Flatten</option>
+          </select>
+        </div>
+      </section>
+
+      {/* Section: Main Voice (real-time global DSP!) */}
+      <section className="px-3.5 py-3 border-b border-black/40 space-y-2.5">
+        <h3 className="text-[11px] font-semibold text-zinc-400">Main Voice</h3>
+
+        <VovSlider
+          label="Pitch"
+          value={mainVoice.pitchShiftSt}
+          min={-12}
+          max={12}
+          step={0.5}
+          display={`${mainVoice.pitchShiftSt > 0 ? '+' : ''}${mainVoice.pitchShiftSt.toFixed(1)} st`}
+          onChange={(v) => onChangeMainVoice({ ...mainVoice, pitchShiftSt: v })}
+        />
+        <VovSlider
+          label="Formants"
+          value={mainVoice.formantShiftSt}
+          min={-12}
+          max={12}
+          step={0.5}
+          display={`${mainVoice.formantShiftSt > 0 ? '+' : ''}${mainVoice.formantShiftSt.toFixed(1)} st`}
+          onChange={(v) => onChangeMainVoice({ ...mainVoice, formantShiftSt: v })}
+        />
+        <VovSlider
+          label="Volume"
+          value={mainVoice.volumePct}
+          min={0}
+          max={150}
+          step={1}
+          display={`${Math.round(mainVoice.volumePct)} %`}
+          onChange={(v) => onChangeMainVoice({ ...mainVoice, volumePct: v })}
+        />
+        <VovSlider
+          label="Pan"
+          value={mainVoice.pan}
+          min={-100}
+          max={100}
+          step={1}
+          display={`${Math.round(mainVoice.pan)}`}
+          onChange={(v) => onChangeMainVoice({ ...mainVoice, pan: v })}
+        />
+      </section>
+
+      {/* Section: UI Brightness + Preview-Sound */}
+      <section className="px-3.5 py-3 space-y-3">
+        <VovSlider
+          label="UI Brightness"
+          value={uiBrightness}
+          min={-28}
+          max={28}
+          step={1}
+          display={`${uiBrightness > 0 ? '+' : ''}${Math.round(uiBrightness)} %`}
+          onChange={onChangeUiBrightness}
+        />
+
+        <button
+          type="button"
+          onClick={onTogglePreviewSound}
+          className={`w-full h-7 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+            previewSound
+              ? 'bg-[#3F3F46] border-white/25 text-white'
+              : 'bg-[#262629] border-black/45 text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          {previewSound ? 'Preview-Sound: Bật' : 'Preview-Sound: Tắt'}
+        </button>
+      </section>
 
       {/* Quiet version readout */}
-      <div className="mt-auto px-4 py-3 border-t border-white/[0.06] flex items-center justify-between text-[11px] text-[#667085] font-mono-num">
+      <div className="mt-auto px-3.5 py-2.5 border-t border-black/40 flex items-center justify-between text-[10px] text-zinc-500 font-mono-num">
         <span className="font-sans">LửaTuning v{getAppVersion()}</span>
-        <span>Xuất kế: {nextExportTag}</span>
+        <span>{nextExportTag}</span>
       </div>
     </aside>
   );
 };
 
-interface SliderRowProps {
+const VovCheck: React.FC<{
+  checked: boolean;
+  label: string;
+  onChange: () => void;
+}> = ({ checked, label, onChange }) => (
+  <button
+    type="button"
+    onClick={onChange}
+    className="inline-flex items-center gap-2 text-[12px] text-zinc-200 hover:text-white cursor-pointer"
+  >
+    <span
+      className={`w-4 h-4 rounded-[4px] border flex items-center justify-center transition-colors ${
+        checked ? 'bg-zinc-600/70 border-zinc-300 text-white' : 'bg-[#232326] border-zinc-500/60'
+      }`}
+    >
+      {checked && <Check className="w-3 h-3 stroke-[2.5]" />}
+    </span>
+    <span>{label}</span>
+  </button>
+);
+
+const VovSlider: React.FC<{
   label: string;
   value: number;
   min: number;
   max: number;
-  step?: number;
-  unit: string;
-  teal?: boolean;
-  onChange: (value: number) => void;
-}
-
-const SliderRow: React.FC<SliderRowProps> = ({
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  unit,
-  teal = false,
-  onChange,
-}) => (
-  <div className="space-y-1.5">
-    <div className="flex items-center justify-between text-[12px]">
-      <span className="text-[#98A2B3]">{label}</span>
-      <span className="font-mono-num text-[#E4E7EC]">
-        {Number.isInteger(step) ? Math.round(value) : value.toFixed(1)}
-        {unit}
+  step: number;
+  display: string;
+  onChange: (val: number) => void;
+}> = ({ label, value, min, max, step, display, onChange }) => (
+  <div className="space-y-1">
+    <div className="text-[11px] text-zinc-300">{label}</div>
+    <div className="flex items-center gap-2">
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="flex-1 h-1 bg-[#1D1D20] rounded-full appearance-none cursor-pointer accent-zinc-200"
+      />
+      <span className="w-[54px] text-right font-mono-num text-[11px] text-zinc-100 bg-[#232326] border border-black/40 rounded px-1.5 py-0.5 shrink-0">
+        {display}
       </span>
     </div>
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      onChange={(e) => onChange(Number(e.target.value))}
-      className={`studio-slider ${teal ? 'studio-slider-teal' : ''}`}
-    />
   </div>
 );

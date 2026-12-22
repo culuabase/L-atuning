@@ -24,7 +24,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   hasAudio,
 }) => {
   return (
-    <header className="h-14 shrink-0 px-6 bg-[#11141A] border-b border-white/[0.08] flex items-center justify-between gap-8">
+    <header className="h-12 shrink-0 px-5 bg-[#28282B] border-b border-black/50 flex items-center justify-between gap-8">
       {/* Zone 1: Single-element brand wordmark */}
       <button
         type="button"

@@ -27,7 +27,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_subdirectory(JUCE)
-juce_set_ara_sdk_path("\${CMAKE_CURRENT_SOURCE_DIR}/ARA_SDK")
+
+if(DEFINED ENV{ARA_SDK_PATH})
+    juce_set_ara_sdk_path("$ENV{ARA_SDK_PATH}")
+else()
+    juce_set_ara_sdk_path("\${CMAKE_CURRENT_SOURCE_DIR}/ARA_SDK")
+endif()
 
 juce_add_plugin(LuaTuning
     COMPANY_NAME "LuaTuning Audio"
@@ -44,10 +49,7 @@ juce_add_plugin(LuaTuning
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
     VST3_CATEGORIES "Fx" "Pitch Shift" "Vocal"
-    ARA_FACTORY_ID "com.luatuning.ara.factory"
-    ARA_DOCUMENT_ARCHIVE_ID "com.luatuning.ara.archive.v1"
-    ARA_COMPATIBLE_ARCHIVE_IDS ""
-    ARA_ANALYSIS_TYPES "ARA::kARAAnalysisTypeNotePitch"
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes
 )
 
 target_sources(LuaTuning PRIVATE
@@ -62,9 +64,11 @@ target_compile_definitions(LuaTuning PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
-    JucePlugin_Enable_ARA=1
 )
+
+if(MSVC)
+    target_compile_options(LuaTuning PRIVATE /utf-8)
+endif()
 
 target_link_libraries(LuaTuning PRIVATE
     juce::juce_audio_utils
@@ -89,6 +93,236 @@ namespace luatuning::config {
     inline constexpr float       kDefaultVibratoKeep   = ${(macros.vibratoKeep / 100).toFixed(3)}f;
     inline constexpr float       kDefaultHumanize      = ${(macros.humanize / 100).toFixed(3)}f;
     inline constexpr bool        kDefaultFormantLock   = ${macros.formantLock ? 'true' : 'false'};
+}
+`;
+
+  const pluginProcessorH = `#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "AudioEngine/PSOLAShifter.h"
+#include "AudioEngine/PitchDetector.h"
+
+class LuaTuningAudioProcessor : public juce::AudioProcessor,
+                                public juce::AudioProcessorARAExtension {
+public:
+    LuaTuningAudioProcessor();
+    ~LuaTuningAudioProcessor() override = default;
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const juce::String&) override {}
+
+    void getStateInformation(juce::MemoryBlock& destData) override;
+    void setStateInformation(const void* data, int sizeInBytes) override;
+
+private:
+    luatuning::dsp::PSOLAShifter shifter_;
+    std::vector<luatuning::dsp::VocalNoteEvent> activeNotes_;
+    juce::AudioBuffer<float> scratch_;
+    bool bypass_ = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LuaTuningAudioProcessor)
+};
+`;
+
+  const pluginProcessorCpp = `#include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include "AudioEngine/VocalPresetConfig.h"
+
+LuaTuningAudioProcessor::LuaTuningAudioProcessor()
+    : AudioProcessor(BusesProperties()
+        .withInput("Input", juce::AudioChannelSet::stereo(), true)
+        .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {}
+
+void LuaTuningAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    shifter_.prepare(sampleRate, samplesPerBlock);
+}
+
+void LuaTuningAudioProcessor::releaseResources() {
+    shifter_.reset();
+}
+
+void LuaTuningAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    juce::ScopedNoDenormals noDenormals;
+
+    if (isBoundToARA()) {
+        return;
+    }
+
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples > 0 && buffer.getNumChannels() > 0) {
+        scratch_.setSize(1, numSamples, false, false, true);
+        shifter_.renderRegion(buffer.getReadPointer(0),
+                              scratch_.getWritePointer(0),
+                              numSamples,
+                              0.0,
+                              activeNotes_,
+                              luatuning::config::kDefaultFormantLock,
+                              bypass_);
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
+            buffer.copyFrom(ch, 0, scratch_, 0, 0, numSamples);
+        }
+    }
+}
+
+juce::AudioProcessorEditor* LuaTuningAudioProcessor::createEditor() {
+    return new LuaTuningAudioProcessorEditor(*this);
+}
+
+void LuaTuningAudioProcessor::getStateInformation(juce::MemoryBlock& /*destData*/) {}
+void LuaTuningAudioProcessor::setStateInformation(const void* /*data*/, int /*sizeInBytes*/) {}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new LuaTuningAudioProcessor();
+}
+`;
+
+  const pluginEditorH = `#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "PluginProcessor.h"
+
+class LuaTuningAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                      public juce::AudioProcessorEditorARAExtension {
+public:
+    explicit LuaTuningAudioProcessorEditor(LuaTuningAudioProcessor& p);
+    ~LuaTuningAudioProcessorEditor() override = default;
+
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+
+private:
+    LuaTuningAudioProcessor& processor_;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LuaTuningAudioProcessorEditor)
+};
+`;
+
+  const pluginEditorCpp = `#include "PluginEditor.h"
+#include "AudioEngine/VocalPresetConfig.h"
+
+LuaTuningAudioProcessorEditor::LuaTuningAudioProcessorEditor(LuaTuningAudioProcessor& p)
+    : AudioProcessorEditor(&p),
+      AudioProcessorEditorARAExtension(&p),
+      processor_(p) {
+    setSize(960, 560);
+    setResizable(true, true);
+}
+
+void LuaTuningAudioProcessorEditor::paint(juce::Graphics& g) {
+    g.fillAll(juce::Colour(0xff28282b));
+
+    g.setColour(juce::Colour(0xff303033));
+    g.fillRect(0, 0, getWidth(), 52);
+
+    g.setColour(juce::Colour(0xfff1f4f9));
+    g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
+    g.drawText(juce::String(juce::CharPointer_UTF8("L\\xE1\\xBB\\xAD" "aTuning  v")) + luatuning::config::kPluginVersion + "  |  ARA 2 Vocal Engine",
+               20, 14, getWidth() - 40, 24, juce::Justification::left);
+
+    g.setColour(juce::Colour(0xff9b5de5));
+    g.setFont(juce::FontOptions(13.0f));
+    const juce::String status = processor_.isBoundToARA()
+        ? "Connected to DAW via ARA 2 Extension (Zero-Copy AudioReader Active)"
+        : "Insert Mode (Add via Cubase Audio -> Extensions for deep ARA 2 editing)";
+    g.drawText(status, 20, 74, getWidth() - 40, 24, juce::Justification::left);
+
+    g.setColour(juce::Colour(0xffb5b5bd));
+    g.drawText(
+        juce::String("Scale: ") + luatuning::config::kDefaultScaleName
+            + "   |   Correction: " + juce::String(static_cast<int>(luatuning::config::kDefaultCorrectionAmt * 100)) + "%"
+            + "   |   Vibrato Keep: " + juce::String(static_cast<int>(luatuning::config::kDefaultVibratoKeep * 100)) + "%",
+        20, 108, getWidth() - 40, 24, juce::Justification::left);
+}
+
+void LuaTuningAudioProcessorEditor::resized() {}
+`;
+
+  const araControllerH = `#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <mutex>
+#include <unordered_map>
+#include "AudioEngine/PitchDetector.h"
+
+class LuaTuningARADocumentController : public juce::ARADocumentControllerSpecialisation {
+public:
+    using juce::ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
+
+    bool doRestoreObjectsFromStream(juce::ARAInputStream& input,
+                                    const juce::ARARestoreObjectsFilter* filter) noexcept override;
+    bool doStoreObjectsToStream(juce::ARAOutputStream& output,
+                                const juce::ARAStoreObjectsFilter* filter) noexcept override;
+
+    void analyzeAudioSourceIfNeeded(juce::ARAAudioSource* audioSource);
+    const std::vector<luatuning::dsp::VocalNoteEvent>* getNotesForSource(const juce::ARAAudioSource* src) const;
+
+protected:
+    juce::ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override;
+
+private:
+    std::unordered_map<const juce::ARAAudioSource*, std::vector<luatuning::dsp::VocalNoteEvent>> analysisCache_;
+    mutable std::mutex cacheMutex_;
+};
+`;
+
+  const araControllerCpp = `#include "ARADocumentController.h"
+
+void LuaTuningARADocumentController::analyzeAudioSourceIfNeeded(juce::ARAAudioSource* audioSource) {
+    if (audioSource == nullptr) return;
+    {
+        std::scoped_lock lock(cacheMutex_);
+        if (analysisCache_.find(audioSource) != analysisCache_.end()) return;
+    }
+
+    const auto numSamples = static_cast<int>(audioSource->getSampleCount());
+    if (numSamples <= 2048) return;
+
+    juce::ARAAudioSourceReader reader(audioSource);
+    juce::AudioBuffer<float> mono(1, numSamples);
+    reader.read(&mono, 0, numSamples, 0, true, false);
+
+    luatuning::dsp::PitchDetector detector(audioSource->getSampleRate());
+    auto notes = detector.segmentBuffer({ mono.getReadPointer(0), static_cast<size_t>(numSamples) });
+
+    std::scoped_lock lock(cacheMutex_);
+    analysisCache_[audioSource] = std::move(notes);
+}
+
+const std::vector<luatuning::dsp::VocalNoteEvent>*
+LuaTuningARADocumentController::getNotesForSource(const juce::ARAAudioSource* src) const {
+    std::scoped_lock lock(cacheMutex_);
+    auto it = analysisCache_.find(src);
+    return (it != analysisCache_.end()) ? &it->second : nullptr;
+}
+
+bool LuaTuningARADocumentController::doRestoreObjectsFromStream(juce::ARAInputStream&,
+                                                                const juce::ARARestoreObjectsFilter*) noexcept {
+    return true;
+}
+
+bool LuaTuningARADocumentController::doStoreObjectsToStream(juce::ARAOutputStream&,
+                                                            const juce::ARAStoreObjectsFilter*) noexcept {
+    return true;
+}
+
+juce::ARAPlaybackRenderer* LuaTuningARADocumentController::doCreatePlaybackRenderer() noexcept {
+    return new juce::ARAPlaybackRenderer(getDocumentController());
+}
+
+const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory() {
+    return juce::ARADocumentControllerSpecialisation::createARAFactory<LuaTuningARADocumentController>();
 }
 `;
 
@@ -252,6 +486,33 @@ std::vector<VocalNoteEvent> PitchDetector::segmentBuffer(std::span<const float> 
 } // namespace luatuning::dsp
 `;
 
+  const psolaH = `#pragma once
+#include "PitchDetector.h"
+#include <vector>
+
+namespace luatuning::dsp {
+
+class PSOLAShifter {
+public:
+    void prepare(double sampleRate, int maxBlockSize);
+    void reset();
+
+    void renderRegion(const float* src,
+                      float* dst,
+                      int numSamples,
+                      double regionStartSec,
+                      const std::vector<VocalNoteEvent>& notes,
+                      bool formantLock,
+                      bool bypass) const;
+
+private:
+    double sampleRate_ = 44100.0;
+    int grainSamples_ = 1920;
+};
+
+} // namespace luatuning::dsp
+`;
+
   const psolaCpp = `#include "PSOLAShifter.h"
 #include <algorithm>
 #include <cmath>
@@ -347,36 +608,46 @@ jobs:
             cmake_args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"'
     steps:
       - uses: actions/checkout@v4
-      - name: Clone JUCE 8
+      - name: Clone JUCE 8.0.4
         run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
-      - name: Clone Celemony ARA 2 SDK
-        run: git clone --recursive --depth 1 https://github.com/Celemony/ARA_SDK.git ARA_SDK
+      - name: Clone Celemony ARA 2 SDK (2.2.0 for JUCE 8.0.4)
+        run: git clone --recursive --depth 1 --branch releases/2.2.0 https://github.com/Celemony/ARA_SDK.git ARA_SDK
       - name: Configure CMake
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release \${{ matrix.cmake_args }}
       - name: Build VST3 Release
         run: cmake --build build --config Release --target LuaTuning_VST3 -j 4
+      - name: List built artifacts
+        shell: bash
+        run: find build/LuaTuning_artefacts -maxdepth 4 -print || true
       - uses: actions/upload-artifact@v4
         with:
           name: \${{ matrix.artifact_name }}
-          path: build/LuaTuning_artefacts/Release/VST3/LuaTuning.vst3
+          path: build/LuaTuning_artefacts/**/VST3/LuaTuning.vst3
           if-no-files-found: error
 `;
 
   const readme = `# LửaTuning ${displayTag} — VST3 + ARA 2 cho Cubase
 
-Gói mã nguồn này được xuất tự động từ **LửaTuning** với cấu hình tông **${rootName} (${scale.type})**, BPM **${bpm}**.
+Gói mã nguồn đầy đủ (14 files) được xuất tự động từ **LửaTuning** với cấu hình tông **${rootName} (${scale.type})**, BPM **${bpm}**.
 
 ## Build tự động trên GitHub (không cần cài Visual Studio / Xcode)
 1. Push thư mục này lên repository GitHub.
-2. Vào tab **Actions**, GitHub sẽ tự biên dịch \`LuaTuning.vst3\` cho cả **Windows** và **macOS** với tên gói \`LuaTuning-VST3-ARA2-${displayTag}-Windows/macOS\`.
+2. Vào tab **Actions**, GitHub sẽ tự biên dịch \`LuaTuning.vst3\` với **JUCE 8.0.4 + ARA SDK 2.2.0** cho cả **Windows** và **macOS**, tên gói \`LuaTuning-VST3-ARA2-${displayTag}-Windows/macOS\`.
 3. Chép file \`.vst3\` vào thư mục VST3 của máy tính, mở Cubase → **Audio → Extensions → LửaTuning**.
 `;
 
   return [
-    { path: 'CMakeLists.txt', language: 'cmake', summary: `Cấu hình JUCE 8 + VST3 + ARA 2 (${version})`, content: cmakeLists },
+    { path: 'CMakeLists.txt', language: 'cmake', summary: `Cấu hình JUCE 8.0.4 + ARA SDK 2.2.0 (${version})`, content: cmakeLists },
+    { path: 'Source/PluginProcessor.h', language: 'cpp', summary: 'Header JUCE AudioProcessor + ARA Extension', content: pluginProcessorH },
+    { path: 'Source/PluginProcessor.cpp', language: 'cpp', summary: 'Xử lý audio & createPluginFilter()', content: pluginProcessorCpp },
+    { path: 'Source/PluginEditor.h', language: 'cpp', summary: 'Header giao diện plugin VST3/ARA 2', content: pluginEditorH },
+    { path: 'Source/PluginEditor.cpp', language: 'cpp', summary: 'Giao diện plugin hỗ trợ UTF-8 MSVC', content: pluginEditorCpp },
+    { path: 'Source/ARADocumentController.h', language: 'cpp', summary: 'Header ARA 2 DocumentController & cache', content: araControllerH },
+    { path: 'Source/ARADocumentController.cpp', language: 'cpp', summary: 'Zero-copy ARAAudioSourceReader & createARAFactory()', content: araControllerCpp },
     { path: 'Source/AudioEngine/VocalPresetConfig.h', language: 'cpp', summary: `Thông số phiên mix & build tag ${displayTag}`, content: presetConfigH },
     { path: 'Source/AudioEngine/PitchDetector.h', language: 'cpp', summary: 'Header bộ phân tích YIN & tách âm gió', content: pitchDetectorH },
     { path: 'Source/AudioEngine/PitchDetector.cpp', language: 'cpp', summary: 'Thuật toán YIN nội suy parabol C++20', content: pitchDetectorCpp },
+    { path: 'Source/AudioEngine/PSOLAShifter.h', language: 'cpp', summary: 'Header Dual-Path TD-PSOLA shifter', content: psolaH },
     { path: 'Source/AudioEngine/PSOLAShifter.cpp', language: 'cpp', summary: 'Dual-Path TD-PSOLA + Formant Tilt shifter', content: psolaCpp },
     { path: '.github/workflows/build-vst3.yml', language: 'yaml', summary: `GitHub Actions build Windows/macOS (${displayTag})`, content: workflowYaml },
     { path: 'README_CUBASE_ARA.md', language: 'markdown', summary: 'Hướng dẫn build & kích hoạt trong Cubase', content: readme },

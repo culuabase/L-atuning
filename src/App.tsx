@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { analyzeAudioBuffer, splitVocalNote } from './audio/pitchDetector';
 import {
-  NOTE_NAMES,
-  SCALE_LABELS,
-  TUNING_PRESETS,
-  computeMacroTargetNotes,
   detectKeyAndScale,
   snapMidiToScale,
 } from './audio/musicTheory';
@@ -16,17 +12,19 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { PitchCanvas } from './components/PitchCanvas';
 import { TopBar } from './components/TopBar';
 import { TransportBar } from './components/TransportBar';
-import {
-  consumeNextExportVersion,
-  peekVersionInfo,
-} from './config/version';
+import { consumeNextExportVersion, peekVersionInfo } from './config/version';
 import {
   AITuningResult,
   AppView,
+  CycleRange,
+  DoubleClickSnapMode,
   EditorTool,
+  GridDivision,
   MacroTuningParams,
+  MainVoiceSettings,
+  PitchPoint,
   ScaleConfig,
-  SnapMode,
+  TimeDisplayMode,
   VocalNote,
 } from './types/vocal';
 
@@ -42,10 +40,34 @@ const DEFAULT_MACROS: MacroTuningParams = {
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('editor');
   const [activeTool, setActiveTool] = useState<EditorTool>('select');
-  const [snapMode, setSnapMode] = useState<SnapMode>('scale');
-  const [scale, setScale] = useState<ScaleConfig>({ root: 0, type: 'major' });
-  const [macros, setMacros] = useState<MacroTuningParams>(DEFAULT_MACROS);
 
+  // Vovious View & Toolbar toggles
+  const [showBlobs, setShowBlobs] = useState(true);
+  const [showCurve, setShowCurve] = useState(true);
+  const [showNoteLabels, setShowNoteLabels] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  // Vovious Time & Pitch Inspector state
+  const [timeDisplayMode, setTimeDisplayMode] = useState<TimeDisplayMode>('beats');
+  const [beatsPerBar, setBeatsPerBar] = useState(4);
+  const [gridDivision, setGridDivision] = useState<GridDivision>('1/4');
+  const [snapCycle, setSnapCycle] = useState(true);
+  const [pitchMode, setPitchMode] = useState<'chromatic' | 'scale'>('chromatic');
+  const [refA4, setRefA4] = useState(440);
+  const [scale, setScale] = useState<ScaleConfig>({ root: 0, type: 'major' });
+  const [showScaleColors, setShowScaleColors] = useState(false);
+  const [snapToSemitones, setSnapToSemitones] = useState(false);
+  const [doubleClickSnap, setDoubleClickSnap] = useState<DoubleClickSnapMode>('pitch_center');
+  const [mainVoice, setMainVoice] = useState<MainVoiceSettings>({
+    pitchShiftSt: 0,
+    formantShiftSt: 0,
+    volumePct: 100,
+    pan: 0,
+  });
+  const [uiBrightness, setUiBrightness] = useState(-8);
+  const [previewSound, setPreviewSound] = useState(true);
+
+  const [macros, setMacros] = useState<MacroTuningParams>(DEFAULT_MACROS);
   const [nextExportTag, setNextExportTag] = useState<string>(() => peekVersionInfo().tag);
 
   const [activeStemId, setActiveStemId] = useState<string>(DEMO_STEMS[0].id);
@@ -53,6 +75,12 @@ export default function App() {
   const [bpm, setBpm] = useState<number>(DEMO_STEMS[0].bpm);
   const [duration, setDuration] = useState<number>(DEMO_STEMS[0].durationSec);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [continuousCurve, setContinuousCurve] = useState<PitchPoint[]>([]);
+  const [cycleRange, setCycleRange] = useState<CycleRange>({
+    start: 0.4,
+    end: 4.0,
+    enabled: false,
+  });
 
   const [notes, setNotes] = useState<VocalNote[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -60,7 +88,6 @@ export default function App() {
   const [future, setFuture] = useState<VocalNote[][]>([]);
 
   const [bypass, setBypass] = useState(false);
-  const [isLooping, setIsLooping] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -73,6 +100,8 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const panNodeRef = useRef<StereoPannerNode | null>(null);
   const rawBufferRef = useRef<AudioBuffer | null>(null);
   const processedBufferRef = useRef<AudioBuffer | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
@@ -94,15 +123,38 @@ export default function App() {
     setNextExportTag(peekVersionInfo().tag);
   }, []);
 
-  const getAudioCtx = useCallback(() => {
+  const ensureAudioGraph = useCallback(() => {
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-      audioCtxRef.current = new AudioContext();
+      const ctx = new AudioContext();
+      const gain = ctx.createGain();
+      const pan = ctx.createStereoPanner();
+      gain.gain.value = mainVoice.volumePct / 100;
+      pan.pan.value = mainVoice.pan / 100;
+      gain.connect(pan);
+      pan.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = gain;
+      panNodeRef.current = pan;
     }
     if (audioCtxRef.current.state === 'suspended') {
       void audioCtxRef.current.resume();
     }
-    return audioCtxRef.current;
-  }, []);
+    return {
+      ctx: audioCtxRef.current,
+      gain: gainNodeRef.current!,
+      pan: panNodeRef.current!,
+    };
+  }, [mainVoice.pan, mainVoice.volumePct]);
+
+  // Real-time Main Voice volume & pan updates without restarting playback!
+  useEffect(() => {
+    if (gainNodeRef.current && audioCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(mainVoice.volumePct / 100, audioCtxRef.current.currentTime, 0.02);
+    }
+    if (panNodeRef.current && audioCtxRef.current) {
+      panNodeRef.current.pan.setTargetAtTime(mainVoice.pan / 100, audioCtxRef.current.currentTime, 0.02);
+    }
+  }, [mainVoice.volumePct, mainVoice.pan]);
 
   const stopPlayback = useCallback(() => {
     if (sourceNodeRef.current) {
@@ -128,12 +180,20 @@ export default function App() {
       if (!buf) return;
       stopPlayback();
 
-      const ctx = getAudioCtx();
+      const { ctx, gain } = ensureAudioGraph();
       const safeOffset = Math.max(0, Math.min(buf.duration - 0.02, startOffset));
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      src.loop = isLooping;
-      src.connect(ctx.destination);
+
+      if (cycleRange.enabled && cycleRange.end > cycleRange.start + 0.1) {
+        src.loop = true;
+        src.loopStart = cycleRange.start;
+        src.loopEnd = Math.min(buf.duration, cycleRange.end);
+      } else {
+        src.loop = false;
+      }
+
+      src.connect(gain);
       src.start(0, safeOffset);
 
       sourceNodeRef.current = src;
@@ -142,7 +202,7 @@ export default function App() {
       setIsPlaying(true);
 
       src.onended = () => {
-        if (sourceNodeRef.current === src && !isLooping) {
+        if (sourceNodeRef.current === src && !src.loop) {
           sourceNodeRef.current = null;
           setIsPlaying(false);
           setCurrentTime(0);
@@ -156,19 +216,25 @@ export default function App() {
       const tick = () => {
         if (!sourceNodeRef.current || !audioCtxRef.current) return;
         const elapsed = audioCtxRef.current.currentTime - playStartCtxTimeRef.current;
-        const pos = playStartOffsetRef.current + elapsed;
-        if (isLooping && buf.duration > 0) {
-          setCurrentTime(pos % buf.duration);
+        const rawPos = playStartOffsetRef.current + elapsed;
+        if (cycleRange.enabled && cycleRange.end > cycleRange.start + 0.1) {
+          const loopLen = cycleRange.end - cycleRange.start;
+          const pos =
+            rawPos >= cycleRange.start
+              ? cycleRange.start + ((rawPos - cycleRange.start) % loopLen)
+              : rawPos;
+          setCurrentTime(pos);
         } else {
-          setCurrentTime(Math.min(buf.duration, pos));
+          setCurrentTime(Math.min(buf.duration, rawPos));
         }
         rafRef.current = requestAnimationFrame(tick);
       };
       rafRef.current = requestAnimationFrame(tick);
     },
-    [bypass, getAudioCtx, isLooping, stopPlayback]
+    [bypass, cycleRange.enabled, cycleRange.end, cycleRange.start, ensureAudioGraph, stopPlayback]
   );
 
+  // Re-render TD-PSOLA processed buffer smoothly on note, bypass, or Main Voice pitch/formant changes
   useEffect(() => {
     const raw = rawBufferRef.current;
     if (!raw) return;
@@ -178,22 +244,57 @@ export default function App() {
 
     renderTimerRef.current = window.setTimeout(() => {
       try {
-        processedBufferRef.current = renderProcessedBuffer(raw, notes, bypass);
+        processedBufferRef.current = renderProcessedBuffer(
+          raw,
+          notes,
+          bypass,
+          mainVoice.pitchShiftSt,
+          mainVoice.formantShiftSt
+        );
         if (sourceNodeRef.current && audioCtxRef.current) {
           const curPos =
             playStartOffsetRef.current + (audioCtxRef.current.currentTime - playStartCtxTimeRef.current);
-          const pos = raw.duration > 0 && isLooping ? curPos % raw.duration : Math.min(raw.duration, curPos);
+          const pos = Math.min(raw.duration, Math.max(0, curPos));
           startPlayback(pos);
         }
       } finally {
         setIsProcessing(false);
       }
-    }, 95);
+    }, 90);
 
     return () => {
       if (renderTimerRef.current) window.clearTimeout(renderTimerRef.current);
     };
-  }, [notes, bypass]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [notes, bypass, mainVoice.pitchShiftSt, mainVoice.formantShiftSt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-analyze pitches when user adjusts Reference (A4)
+  const reAnalyzeBuffer = useCallback(
+    (buffer: AudioBuffer, newRefA4: number) => {
+      const { notes: detected, pitchCurve, waveformPeaks: peaks } = analyzeAudioBuffer(buffer, newRefA4);
+      setWaveformPeaks(peaks);
+      setContinuousCurve(pitchCurve);
+      setNotes(detected);
+      processedBufferRef.current = renderProcessedBuffer(
+        buffer,
+        detected,
+        bypass,
+        mainVoice.pitchShiftSt,
+        mainVoice.formantShiftSt
+      );
+      return detected;
+    },
+    [bypass, mainVoice.formantShiftSt, mainVoice.pitchShiftSt]
+  );
+
+  const handleChangeRefA4 = useCallback(
+    (hz: number) => {
+      setRefA4(hz);
+      if (rawBufferRef.current) {
+        reAnalyzeBuffer(rawBufferRef.current, hz);
+      }
+    },
+    [reAnalyzeBuffer]
+  );
 
   const loadAudioBuffer = useCallback(
     (buffer: AudioBuffer, options: { bpm: number; scale?: ScaleConfig; customName: string | null; label: string }) => {
@@ -203,24 +304,25 @@ export default function App() {
       setBpm(options.bpm);
       setCustomFileName(options.customName);
       setCurrentTime(0);
+      setCycleRange({
+        start: Math.min(0.4, buffer.duration * 0.05),
+        end: Math.min(buffer.duration, Math.max(2.0, buffer.duration * 0.55)),
+        enabled: false,
+      });
       setSelectedIds(new Set());
       setHistory([]);
       setFuture([]);
       setAiResult(null);
       setAiPreviewActive(false);
 
-      const { notes: detected, waveformPeaks: peaks } = analyzeAudioBuffer(buffer);
-      setWaveformPeaks(peaks);
-      setNotes(detected);
-
+      const detected = reAnalyzeBuffer(buffer, refA4);
       const detectedKey = options.scale ?? detectKeyAndScale(detected).scale;
       setScale(detectedKey);
       setMacros(DEFAULT_MACROS);
-      processedBufferRef.current = renderProcessedBuffer(buffer, detected, false);
 
-      showToast(`Đã phân tích ${options.label} · ${detected.filter((n) => !n.isUnvoiced).length} nốt hữu thanh`);
+      showToast(`Đã phân tích ${options.label} · ${detected.filter((n) => !n.isUnvoiced).length} nốt`);
     },
-    [showToast, stopPlayback]
+    [reAnalyzeBuffer, refA4, showToast, stopPlayback]
   );
 
   const loadDemoStem = useCallback(
@@ -245,9 +347,7 @@ export default function App() {
 
   useEffect(() => {
     void loadDemoStem(DEMO_STEMS[0].id);
-    return () => {
-      stopPlayback();
-    };
+    return () => stopPlayback();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleImportFile = useCallback(
@@ -255,20 +355,16 @@ export default function App() {
       setIsProcessing(true);
       try {
         const arr = await file.arrayBuffer();
-        const ctx = getAudioCtx();
+        const { ctx } = ensureAudioGraph();
         const decoded = await ctx.decodeAudioData(arr);
-        loadAudioBuffer(decoded, {
-          bpm,
-          customName: file.name,
-          label: file.name,
-        });
+        loadAudioBuffer(decoded, { bpm, customName: file.name, label: file.name });
       } catch {
         showToast('Không thể giải mã file audio này. Hãy thử WAV, MP3 hoặc OGG.');
       } finally {
         setIsProcessing(false);
       }
     },
-    [bpm, getAudioCtx, loadAudioBuffer, showToast]
+    [bpm, ensureAudioGraph, loadAudioBuffer, showToast]
   );
 
   const handleToggleRecord = useCallback(async () => {
@@ -294,12 +390,8 @@ export default function App() {
         setIsProcessing(true);
         try {
           const arr = await blob.arrayBuffer();
-          const decoded = await getAudioCtx().decodeAudioData(arr);
-          loadAudioBuffer(decoded, {
-            bpm,
-            customName: 'Bản thu Micro mới',
-            label: 'bản thu micro',
-          });
+          const decoded = await ensureAudioGraph().ctx.decodeAudioData(arr);
+          loadAudioBuffer(decoded, { bpm, customName: 'Bản thu Micro mới', label: 'bản thu micro' });
         } catch {
           showToast('Không thể xử lý bản thu micro.');
         } finally {
@@ -309,11 +401,11 @@ export default function App() {
 
       mr.start();
       setIsRecording(true);
-      showToast('Đang thu âm micro... Nhấn Dừng để phân tích cao độ.');
+      showToast('Đang thu âm micro... Nhấn lại để dừng và phân tích.');
     } catch {
       showToast('Không truy cập được micro. Vui lòng cấp quyền trên trình duyệt.');
     }
-  }, [bpm, getAudioCtx, isRecording, loadAudioBuffer, showToast, stopPlayback]);
+  }, [bpm, ensureAudioGraph, isRecording, loadAudioBuffer, showToast, stopPlayback]);
 
   const handleUpdateNotes = useCallback(
     (nextNotes: VocalNote[], commitHistory: boolean) => {
@@ -354,118 +446,76 @@ export default function App() {
       const next = notes.flatMap((n) => (n.id === noteId ? [result[0], result[1]] : [n]));
       handleUpdateNotes(next, true);
       setSelectedIds(new Set([result[0].id, result[1].id]));
-      showToast('Đã tách đôi khối nốt.');
     },
     [handleUpdateNotes, notes, showToast]
   );
 
-  const handleAutoDetectKey = useCallback(() => {
-    const { scale: detected, confidence } = detectKeyAndScale(notes);
-    setScale(detected);
-    showToast(
-      `Đã dò tông: ${NOTE_NAMES[detected.root]} ${SCALE_LABELS[detected.type]} (${Math.round(confidence * 100)}%)`
-    );
-  }, [notes, showToast]);
-
-  const handleChangeMacros = useCallback(
-    (nextMacros: MacroTuningParams, applyNow: boolean) => {
-      setMacros(nextMacros);
-      if (applyNow) {
-        const updated = computeMacroTargetNotes(
-          notes,
-          scale,
-          nextMacros,
-          selectedIds.size > 0 ? selectedIds : undefined
-        );
-        handleUpdateNotes(updated, true);
-      }
-    },
-    [handleUpdateNotes, notes, scale, selectedIds]
-  );
-
-  const handleApplyPreset = useCallback(
-    (presetId: string) => {
-      const preset = TUNING_PRESETS.find((p) => p.id === presetId);
-      if (!preset) return;
-      setMacros(preset.macros);
-      const updated = computeMacroTargetNotes(notes, scale, preset.macros);
-      handleUpdateNotes(updated, true);
-      setAiPreviewActive(false);
-      showToast(`Đã áp dụng mẫu: ${preset.name}`);
-    },
-    [handleUpdateNotes, notes, scale, showToast]
-  );
-
-  const handleUpdateSelectedNotes = useCallback(
-    (patch: Partial<VocalNote>) => {
-      if (selectedIds.size === 0) return;
-      const updated = notes.map((n) => (selectedIds.has(n.id) ? { ...n, ...patch } : n));
-      handleUpdateNotes(updated, true);
-    },
-    [handleUpdateNotes, notes, selectedIds]
-  );
-
   const handleQuickSnapSelected = useCallback(() => {
     if (selectedIds.size === 0) return;
-    const updated = notes.map((n) =>
-      selectedIds.has(n.id) && !n.isUnvoiced
-        ? { ...n, targetMidi: snapMidiToScale(n.originalMidi, scale) }
-        : n
+    handleUpdateNotes(
+      notes.map((n) =>
+        selectedIds.has(n.id) && !n.isUnvoiced
+          ? { ...n, targetMidi: snapMidiToScale(n.originalMidi, scale) }
+          : n
+      ),
+      true
     );
-    handleUpdateNotes(updated, true);
-    showToast('Đã khóa cao độ các nốt đang chọn vào Scale.');
-  }, [handleUpdateNotes, notes, scale, selectedIds, showToast]);
+  }, [handleUpdateNotes, notes, scale, selectedIds]);
 
   const handleQuickFlattenSelected = useCallback(() => {
     if (selectedIds.size === 0) return;
-    const updated = notes.map((n) =>
-      selectedIds.has(n.id) && !n.isUnvoiced
-        ? { ...n, driftFlatten: 0.85, vibratoScale: Math.min(n.vibratoScale, 0.35) }
-        : n
+    handleUpdateNotes(
+      notes.map((n) =>
+        selectedIds.has(n.id) && !n.isUnvoiced
+          ? { ...n, driftFlatten: 0.9, vibratoScale: Math.min(n.vibratoScale, 0.25) }
+          : n
+      ),
+      true
     );
-    handleUpdateNotes(updated, true);
-    showToast('Đã làm phẳng drift & rung cho các nốt đang chọn.');
-  }, [handleUpdateNotes, notes, selectedIds, showToast]);
+  }, [handleUpdateNotes, notes, selectedIds]);
 
   const handleQuickFormantStep = useCallback(
     (delta: number) => {
       if (selectedIds.size === 0) return;
-      const updated = notes.map((n) =>
-        selectedIds.has(n.id) && !n.isUnvoiced
-          ? { ...n, formantShift: Math.max(-12, Math.min(12, n.formantShift + delta)) }
-          : n
+      handleUpdateNotes(
+        notes.map((n) =>
+          selectedIds.has(n.id) && !n.isUnvoiced
+            ? { ...n, formantShift: Math.max(-12, Math.min(12, n.formantShift + delta)) }
+            : n
+        ),
+        true
       );
-      handleUpdateNotes(updated, true);
     },
     [handleUpdateNotes, notes, selectedIds]
   );
 
   const handleResetSelectedNotes = useCallback(() => {
     if (selectedIds.size === 0) return;
-    const updated = notes.map((n) =>
-      selectedIds.has(n.id)
-        ? {
-            ...n,
-            targetMidi: n.originalMidi,
-            vibratoScale: 1,
-            driftFlatten: 0,
-            transitionMs: 65,
-            formantShift: 0,
-            gainDb: 0,
-            sibilanceGainDb: 0,
-          }
-        : n
+    handleUpdateNotes(
+      notes.map((n) =>
+        selectedIds.has(n.id)
+          ? {
+              ...n,
+              targetMidi: n.originalMidi,
+              vibratoScale: 1,
+              driftFlatten: 0,
+              transitionMs: 65,
+              formantShift: 0,
+              gainDb: 0,
+              sibilanceGainDb: 0,
+            }
+          : n
+      ),
+      true
     );
-    handleUpdateNotes(updated, true);
-    showToast('Đã khôi phục nốt về nguyên bản.');
-  }, [handleUpdateNotes, notes, selectedIds, showToast]);
+  }, [handleUpdateNotes, notes, selectedIds]);
 
   const handleApplyAIResult = useCallback(
     (res: AITuningResult) => {
       const map = new Map(res.notes.map((n) => [n.id, n]));
       setScale({ root: res.detectedKeyRoot, type: res.detectedScaleType });
+      setPitchMode('scale');
       setMacros(res.recommendedMacros);
-
       const updated = notes.map((n) => {
         const s = map.get(n.id);
         if (!s || n.isUnvoiced) return n;
@@ -478,23 +528,27 @@ export default function App() {
           transitionMs: res.recommendedMacros.transitionSpeedMs,
         };
       });
-
       handleUpdateNotes(updated, true);
       setAiPreviewActive(false);
       setActiveView('editor');
-      showToast('Đã áp dụng cấu hình AI Tuning vào lưới vocal.');
+      showToast('Đã áp dụng đề xuất AI Tuning.');
     },
     [handleUpdateNotes, notes, showToast]
   );
 
-  // Auto-increment build tag on every WAV export
   const handleExportWav = useCallback(() => {
     const raw = rawBufferRef.current;
     if (!raw) return;
     setIsExporting(true);
     try {
       const info = consumeNextExportVersion();
-      const rendered = renderProcessedBuffer(raw, notes, false);
+      const rendered = renderProcessedBuffer(
+        raw,
+        notes,
+        false,
+        mainVoice.pitchShiftSt,
+        mainVoice.formantShiftSt
+      );
       const wavBlob = encodeAudioBufferToWav(rendered);
       const url = URL.createObjectURL(wavBlob);
       const a = document.createElement('a');
@@ -510,7 +564,7 @@ export default function App() {
     } finally {
       setIsExporting(false);
     }
-  }, [activeStemId, customFileName, notes, refreshNextExportTag, showToast]);
+  }, [activeStemId, customFileName, mainVoice.formantShiftSt, mainVoice.pitchShiftSt, notes, refreshNextExportTag, showToast]);
 
   const handleSeek = useCallback(
     (time: number) => {
@@ -523,8 +577,15 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) stopPlayback();
-    else startPlayback(currentTime >= duration - 0.05 ? 0 : currentTime);
-  }, [currentTime, duration, isPlaying, startPlayback, stopPlayback]);
+    else {
+      const startPos = cycleRange.enabled
+        ? Math.max(cycleRange.start, currentTime >= cycleRange.end - 0.05 ? cycleRange.start : currentTime)
+        : currentTime >= duration - 0.05
+          ? 0
+          : currentTime;
+      startPlayback(startPos);
+    }
+  }, [currentTime, cycleRange, duration, isPlaying, startPlayback, stopPlayback]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -550,21 +611,16 @@ export default function App() {
         else if (k === 's') setActiveTool('split');
         else if (k === 'f') setActiveTool('formant');
         else if (k === 'b') setActiveTool('sibilance');
-        else if (k === 'l') setIsLooping((prev) => !prev);
+        else if (k === 'l') setCycleRange((prev) => ({ ...prev, enabled: !prev.enabled }));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeView, handleRedo, handleTogglePlay, handleUndo]);
 
-  const selectedNotes = useMemo(
-    () => notes.filter((n) => selectedIds.has(n.id)),
-    [notes, selectedIds]
-  );
-
   return (
     <div
-      className="h-screen w-screen flex flex-col bg-[#0D0F13] text-[#E8ECF2] overflow-hidden"
+      className="h-screen w-screen flex flex-col bg-[#222225] text-[#F4F4F5] overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDraggingFile(true);
@@ -576,9 +632,7 @@ export default function App() {
         e.preventDefault();
         setIsDraggingFile(false);
         const file = e.dataTransfer.files?.[0];
-        if (file && file.type.startsWith('audio/')) {
-          void handleImportFile(file);
-        }
+        if (file && file.type.startsWith('audio/')) void handleImportFile(file);
       }}
     >
       <TopBar
@@ -592,22 +646,30 @@ export default function App() {
       {activeView === 'editor' && (
         <div className="flex-1 min-h-0 flex flex-col">
           <TransportBar
-            snapMode={snapMode}
-            onChangeSnap={setSnapMode}
+            activeTool={activeTool}
+            onSelectTool={setActiveTool}
+            showBlobs={showBlobs}
+            onToggleBlobs={() => setShowBlobs((p) => !p)}
+            showCurve={showCurve}
+            onToggleCurve={() => setShowCurve((p) => !p)}
+            showNoteLabels={showNoteLabels}
+            onToggleNoteLabels={() => setShowNoteLabels((p) => !p)}
             isPlaying={isPlaying}
             onTogglePlay={handleTogglePlay}
             onStop={() => {
               stopPlayback();
-              setCurrentTime(0);
+              setCurrentTime(cycleRange.enabled ? cycleRange.start : 0);
             }}
-            isLooping={isLooping}
-            onToggleLoop={() => setIsLooping((p) => !p)}
+            onSkipStart={() => handleSeek(0)}
+            onSkipEnd={() => handleSeek(Math.max(0, duration - 0.1))}
+            isLooping={cycleRange.enabled}
+            onToggleLoop={() => setCycleRange((prev) => ({ ...prev, enabled: !prev.enabled }))}
             bypass={bypass}
             onToggleBypass={() => setBypass((p) => !p)}
-            currentTime={currentTime}
-            duration={duration}
-            bpm={bpm}
-            onChangeBpm={setBpm}
+            volumePct={mainVoice.volumePct}
+            onChangeVolume={(volumePct) => setMainVoice((mv) => ({ ...mv, volumePct }))}
+            inspectorOpen={inspectorOpen}
+            onToggleInspector={() => setInspectorOpen((p) => !p)}
             canUndo={history.length > 0}
             canRedo={future.length > 0}
             onUndo={handleUndo}
@@ -624,14 +686,28 @@ export default function App() {
           <div className="flex-1 min-h-0 flex">
             <PitchCanvas
               notes={notes}
+              continuousCurve={continuousCurve}
               selectedIds={selectedIds}
               onSelectIds={setSelectedIds}
               onUpdateNotes={handleUpdateNotes}
               onSplitNote={handleSplitNote}
               activeTool={activeTool}
-              onSelectTool={setActiveTool}
-              snapMode={snapMode}
               scale={scale}
+              pitchMode={pitchMode}
+              showScaleColors={showScaleColors}
+              snapToSemitones={snapToSemitones}
+              doubleClickSnap={doubleClickSnap}
+              showBlobs={showBlobs}
+              showCurve={showCurve}
+              showNoteLabels={showNoteLabels}
+              timeDisplayMode={timeDisplayMode}
+              beatsPerBar={beatsPerBar}
+              gridDivision={gridDivision}
+              snapCycle={snapCycle}
+              cycleRange={cycleRange}
+              onChangeCycleRange={setCycleRange}
+              refA4={refA4}
+              uiBrightness={uiBrightness}
               duration={duration}
               bpm={bpm}
               currentTime={currentTime}
@@ -639,25 +715,47 @@ export default function App() {
               waveformPeaks={waveformPeaks}
               aiPreviewNotes={aiPreviewActive && aiResult ? aiResult.notes : null}
               bypass={bypass}
+              previewSound={previewSound}
               onQuickSnapSelected={handleQuickSnapSelected}
               onQuickFlattenSelected={handleQuickFlattenSelected}
               onQuickResetSelected={handleResetSelectedNotes}
               onQuickFormantStep={handleQuickFormantStep}
             />
 
-            <InspectorPanel
-              scale={scale}
-              onChangeScale={setScale}
-              onAutoDetectKey={handleAutoDetectKey}
-              macros={macros}
-              onChangeMacros={handleChangeMacros}
-              onApplyPreset={handleApplyPreset}
-              selectedNotes={selectedNotes}
-              onUpdateSelectedNotes={handleUpdateSelectedNotes}
-              onResetSelectedNotes={handleResetSelectedNotes}
-              onOpenAIView={() => setActiveView('ai')}
-              nextExportTag={nextExportTag}
-            />
+            {inspectorOpen && (
+              <InspectorPanel
+                notes={notes}
+                timeDisplayMode={timeDisplayMode}
+                onChangeTimeDisplay={setTimeDisplayMode}
+                beatsPerBar={beatsPerBar}
+                onChangeBeatsPerBar={setBeatsPerBar}
+                bpm={bpm}
+                onChangeBpm={setBpm}
+                gridDivision={gridDivision}
+                onChangeGridDivision={setGridDivision}
+                snapCycle={snapCycle}
+                onToggleSnapCycle={() => setSnapCycle((p) => !p)}
+                pitchMode={pitchMode}
+                onChangePitchMode={setPitchMode}
+                refA4={refA4}
+                onChangeRefA4={handleChangeRefA4}
+                scale={scale}
+                onChangeScale={setScale}
+                showScaleColors={showScaleColors}
+                onToggleShowScaleColors={() => setShowScaleColors((p) => !p)}
+                snapToSemitones={snapToSemitones}
+                onToggleSnapToSemitones={() => setSnapToSemitones((p) => !p)}
+                doubleClickSnap={doubleClickSnap}
+                onChangeDoubleClickSnap={setDoubleClickSnap}
+                mainVoice={mainVoice}
+                onChangeMainVoice={setMainVoice}
+                uiBrightness={uiBrightness}
+                onChangeUiBrightness={setUiBrightness}
+                previewSound={previewSound}
+                onTogglePreviewSound={() => setPreviewSound((p) => !p)}
+                nextExportTag={nextExportTag}
+              />
+            )}
           </div>
         </div>
       )}
@@ -691,20 +789,20 @@ export default function App() {
       )}
 
       {isDraggingFile && (
-        <div className="fixed inset-0 z-50 bg-[#0D0F13]/85 backdrop-blur-sm border-2 border-dashed border-orange-500 flex items-center justify-center pointer-events-none">
+        <div className="fixed inset-0 z-50 bg-[#18181B]/85 backdrop-blur-sm border-2 border-dashed border-purple-400 flex items-center justify-center pointer-events-none">
           <div className="text-center space-y-1">
-            <div className="text-[18px] font-semibold text-orange-400">
+            <div className="text-[18px] font-semibold text-white">
               Thả file âm thanh vocal vào đây
             </div>
-            <div className="text-[13px] text-[#98A2B3]">
-              Hỗ trợ WAV, MP3, FLAC, OGG — phân tích tự động bằng YIN Engine
+            <div className="text-[13px] text-zinc-400">
+              Hỗ trợ WAV, MP3, FLAC, OGG — phân tích tự động bằng YIN Hybrid Engine
             </div>
           </div>
         </div>
       )}
 
       {toast && (
-        <div className="fixed left-1/2 -translate-x-1/2 bottom-16 z-40 px-4 py-2 rounded-md bg-[#1B2029] border border-white/15 shadow-xl text-[12px] font-medium text-[#F1F4F9] pointer-events-none">
+        <div className="fixed left-1/2 -translate-x-1/2 bottom-20 z-40 px-4 py-2 rounded-md bg-[#18181B] border border-white/15 shadow-xl text-[12px] font-medium text-zinc-100 pointer-events-none">
           {toast}
         </div>
       )}
